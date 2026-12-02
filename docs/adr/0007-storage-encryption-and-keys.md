@@ -279,3 +279,38 @@ Gate 口径：G1–G7 是 storage spike 的可执行证据；G15 已由生产 `s
 - `docs/plans/2026/11/0001-yochat-rewrite/design.md` 的存储加密占位。
 
 不取代 ADR-0003 的范围、ADR-0004 的测试/性能门、ADR-0006 的会话加密与 rekey 方案。
+
+## 2026-12-02 修订：恢复短语与恢复文件（Plan 0016 S4-A）
+
+本 ADR 原「不做恢复短语」的排除项由本节取代。恢复短语是用户私钥的可写形式（GLOSSARY），不是新的密钥体系。
+
+### 工件与密钥层次
+
+新增实例工件 `recovery.bin`（0600，与 `keystore.bin` 同目录；`StorePaths.recoveryFile`）：
+
+```
+magic "YCRP" | version 1 | kdf 1 | memoryKiB u32 | iterations u32 | parallelism u32 | salt 16
+| nonceA 12 | cipherA = seal(KDF(phrase), "recovery-master/v1" || header, master 32)
+| nonceR 12 | cipherR = seal(KDF(phrase), "recovery-restore/v1" || header, userPrivate 32 || userPublic 32)
+| nonceB 12 | cipherB = seal(identityKey, "recovery-view/v1", UTF-8 phrase)
+```
+
+- `cipherA` 只用于本机解锁：它包住与 `keystore.bin` 相同的 master。
+- `cipherR` 只用于新设备恢复：它包住 user 密钥，不与 master 绑定。恢复流程生成**新的 master** 与新的 device 密钥，因此新实例与旧 `data.db` 不共享 `databaseKey`；旧库副本仍需旧口令或旧 `recovery.bin` 才能打开。
+- `cipherB` 只用于解锁后再次查看短语；它用 `identityKey` 密封，短语不以明文落盘。
+- 三个新密封域的 AAD 域标签如上；`cipherA`/`cipherR` 的 AAD 绑定完整的 34 字节头，头内 KDF 参数在派生之前做与 `KeyFile` 相同的范围校验（16–256 MiB、1–10、1–4），越界返回 `UnlockFailed`，不按头部值分配内存。
+
+### 失败关闭
+
+- 短语词数或校验和错误：`InvalidPhrase`，不进入 KDF。
+- `recovery.bin` 缺失或损坏：`UnlockFailed`，不区分原因。
+- 恢复准入：`data.db`、`identity.bin`、`keystore.bin` 都不存在；`recovery.bin` 可以作为输入存在。恢复在临时目录写全后原子改名，中途失败不留下部分实例。
+- 本 ADR 的 `master` 不轮换规则不变：重新生成短语只重写 `recovery.bin`，同一 master 不变；旧恢复文件副本 + 旧短语仍然有效，界面如实说明。
+
+### 与外部评审的关系
+
+owner 2026-12-02 确认按 S4 三波开工，未把独立外部密码学评审设为交付门（AGENTS §10 的现行口径）。内部两轴评审与负向用例仍是完成条件。
+
+### 逻辑删除，不承诺物理擦除
+
+消息删除（ADR-0015）覆盖 `messages.body` 与 `message_quotes.sealed_excerpt`，但 SQLite WAL/free page、备份与已发送的 `wire` 密文仍可能保留正文。本 ADR 早已声明 `secure_delete` 不清理 WAL、不承诺物理擦除；本节再次确认，界面不得写「物理不可恢复」。
