@@ -8,13 +8,14 @@ import org.typelevel.doobie.implicits.*
   */
 private[store] object Schema:
 
-  val Version: Long = 6L
+  val Version: Long = 7L
 
   private val BaseTables = Vector("meta", "sessions", "messages", "contacts", "invitations", "conversations")
   private val V3Tables   = BaseTables ++ Vector("devices", "device_sync", "companion_messages")
   private val V4Tables   = V3Tables :+ "peer_device_lists"
   private val V5Tables   = V4Tables ++ Vector("delivery_receipts", "message_order")
   private val V6Tables   = V5Tables :+ "blocked_peers"
+  private val V7Tables   = V6Tables ++ Vector("message_quotes", "companion_deletions", "contact_groups", "contact_group_members")
 
   def initialize: ConnectionIO[Unit] =
     for
@@ -71,6 +72,7 @@ private[store] object Schema:
       _ <- createV4Tables
       _ <- createV5Tables
       _ <- createV6Tables
+      _ <- createV7Tables
       _ <- sql"CREATE INDEX messages_conversation_order ON messages(conversation_id, author_pub, seq)".update.run
       _ <- sql"CREATE INDEX IF NOT EXISTS sessions_peer_user_id ON sessions(peer_user_pub, id)".update.run
       _ <- sql"CREATE INDEX messages_sync_seq ON messages(sync_seq)".update.run
@@ -87,7 +89,8 @@ private[store] object Schema:
                    case Some(3L) => v3TablesPresent.flatMap(_ => migrateFromThree)
                    case Some(4L) => v4TablesPresent.flatMap(_ => migrateFromFour)
                    case Some(5L) => v5TablesPresent.flatMap(_ => migrateFromFive)
-                   case Some(6L) => v6TablesPresent
+                   case Some(6L) => v6TablesPresent.flatMap(_ => migrateFromSix)
+                   case Some(7L) => v7TablesPresent
                    case Some(_)  => abort(StorageError.UnsupportedSchema)
                    case None     => abort(StorageError.UnsupportedSchema)
       lock    <- sql"SELECT value FROM meta WHERE key = 'lock-generation'".query[Long].option
@@ -214,6 +217,54 @@ private[store] object Schema:
     requiredTableCount(V6Tables).flatMap { count =>
       if count == V6Tables.size.toLong then FC.unit else abort(StorageError.UnsupportedSchema)
     }
+
+  private def migrateFromSix: ConnectionIO[Unit] =
+    for
+      _ <- createV7Tables
+      _ <- writeMeta("schema_version", Version)
+    yield ()
+
+  private def v7TablesPresent: ConnectionIO[Unit] =
+    requiredTableCount(V7Tables).flatMap { count =>
+      if count == V7Tables.size.toLong then FC.unit else abort(StorageError.UnsupportedSchema)
+    }
+
+  private def createV7Tables: ConnectionIO[Unit] =
+    for
+      _ <- sql"""CREATE TABLE IF NOT EXISTS message_quotes (
+                 |  reply_message_id INTEGER PRIMARY KEY NOT NULL,
+                 |  quoted_conversation_id BLOB NOT NULL,
+                 |  quoted_author_pub BLOB NOT NULL,
+                 |  quoted_device_pub BLOB NOT NULL,
+                 |  quoted_seq INTEGER NOT NULL,
+                 |  sealed_excerpt BLOB NOT NULL,
+                 |  created_at INTEGER NOT NULL
+                 |)""".stripMargin.update.run
+      _ <-
+        sql"CREATE INDEX IF NOT EXISTS message_quotes_target ON message_quotes(quoted_conversation_id, quoted_device_pub, quoted_seq)".update.run
+      _ <- sql"""CREATE TABLE IF NOT EXISTS companion_deletions (
+                 |  conversation_id BLOB NOT NULL,
+                 |  device_pub BLOB NOT NULL,
+                 |  seq INTEGER NOT NULL,
+                 |  received_at INTEGER NOT NULL,
+                 |  state TEXT NOT NULL,
+                 |  PRIMARY KEY (conversation_id, device_pub, seq)
+                 |)""".stripMargin.update.run
+      _ <- sql"CREATE INDEX IF NOT EXISTS companion_deletions_state ON companion_deletions(state, received_at)".update.run
+      _ <- sql"""CREATE TABLE IF NOT EXISTS contact_groups (
+                 |  id BLOB PRIMARY KEY NOT NULL,
+                 |  sealed BLOB NOT NULL,
+                 |  version INTEGER NOT NULL,
+                 |  created_at INTEGER NOT NULL,
+                 |  updated_at INTEGER NOT NULL
+                 |)""".stripMargin.update.run
+      _ <- sql"""CREATE TABLE IF NOT EXISTS contact_group_members (
+                 |  group_id BLOB NOT NULL,
+                 |  user_pub BLOB NOT NULL,
+                 |  PRIMARY KEY (group_id, user_pub)
+                 |)""".stripMargin.update.run
+      _ <- sql"CREATE INDEX IF NOT EXISTS contact_group_members_user ON contact_group_members(user_pub)".update.run
+    yield ()
 
   private def createV6Tables: ConnectionIO[Unit] =
     for

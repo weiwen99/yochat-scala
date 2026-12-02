@@ -216,7 +216,25 @@ final class AppEffectExecutor(
                               message.order
                             )
                             .flatMap {
-                              case Right(append) => onOutboundPersisted(append.message, lock).attempt.void.as(Right(()))
+                              case Right(append) =>
+                                val quoted = message.quote match
+                                  case None        => IO.pure(Right(()))
+                                  case Some(value) =>
+                                    store
+                                      .upsertQuote(
+                                        append.message.id,
+                                        message.conversationId,
+                                        value.authorPub.bytes,
+                                        message.devicePub.bytes,
+                                        message.seq,
+                                        value.excerpt,
+                                        append.message.createdAt
+                                      )
+                                      .map(mapStore)
+                                quoted.flatMap {
+                                  case Left(error) => IO.pure(Left(error))
+                                  case Right(_)    => onOutboundPersisted(append.message, lock).attempt.void.as(Right(()))
+                                }
                               case Left(error)   => IO.pure(Left(AppExecutionError.StoreFailed(error)))
                             }
     yield result
@@ -271,7 +289,24 @@ final class AppEffectExecutor(
                                                retired,
                                                message.order
                                              )
-                                          ).map(mapStore)
+                                          ).flatMap {
+                                            case Left(error)   => IO.pure(Left(AppExecutionError.StoreFailed(error)))
+                                            case Right(result) =>
+                                              message.quote match
+                                                case None        => IO.pure(Right(()))
+                                                case Some(value) =>
+                                                  store
+                                                    .upsertQuote(
+                                                      result.message.id,
+                                                      session.conversationId,
+                                                      value.authorPub.bytes,
+                                                      message.devicePub.bytes,
+                                                      message.seq,
+                                                      value.excerpt,
+                                                      result.message.createdAt
+                                                    )
+                                                    .map(mapStore)
+                                          }
                     yield appended
     yield result
 

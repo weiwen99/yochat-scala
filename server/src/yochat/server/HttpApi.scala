@@ -56,13 +56,110 @@ final class HttpApi private ():
             post {
               entity(as[String]) { body =>
                 withObject(body) { json =>
+                  field(json, "recoveryPhrase") match
+                    case Some(_) =>
+                      string(json, "recoveryPhrase") match
+                        case Right(phrase) =>
+                          service.unlockWithRecoveryPhrase(phrase.toCharArray).flatMap {
+                            case Right(_)    => service.stateJson
+                            case Left(error) => IO.pure(Left(error))
+                          }
+                        case Left(error)   => IO.pure(Left(error))
+                    case None    =>
+                      string(json, "passphrase") match
+                        case Right(passphrase) =>
+                          service.unlock(passphrase.toCharArray).flatMap {
+                            case Right(_)    => service.stateJson
+                            case Left(error) => IO.pure(Left(error))
+                          }
+                        case Left(error)       => IO.pure(Left(error))
+                }
+              }
+            }
+          } ~
+          path("recovery" / "status") {
+            get {
+              completeResult(service.recoveryStatus.map(Right(_)))
+            }
+          } ~
+          path("recovery" / "create") {
+            post {
+              completeResult(service.createRecovery)
+            }
+          } ~
+          path("recovery" / "confirm") {
+            post {
+              entity(as[String]) { body =>
+                withObject(body) { json =>
+                  words(json) match
+                    case Right(values) => service.confirmRecovery(values)
+                    case Left(error)   => IO.pure(Left(error))
+                }
+              }
+            }
+          } ~
+          path("recovery" / "ack") {
+            post {
+              entity(as[String]) { body =>
+                withObject(body) { json =>
                   string(json, "passphrase") match
-                    case Right(passphrase) =>
-                      service.unlock(passphrase.toCharArray).flatMap {
-                        case Right(_)    => service.stateJson
-                        case Left(error) => IO.pure(Left(error))
-                      }
-                    case Left(error)       => IO.pure(Left(error))
+                    case Right(value) => service.ackRecovery(value.toCharArray)
+                    case Left(error)  => IO.pure(Left(error))
+                }
+              }
+            }
+          } ~
+          path("recovery" / "reveal") {
+            post {
+              entity(as[String]) { body =>
+                withObject(body) { json =>
+                  string(json, "passphrase") match
+                    case Right(value) => service.revealRecovery(value.toCharArray)
+                    case Left(error)  => IO.pure(Left(error))
+                }
+              }
+            }
+          } ~
+          path("recovery" / "file") {
+            get {
+              completeResult(service.recoveryStatus.map(Right(_)))
+            } ~
+              post {
+                entity(as[String]) { body =>
+                  withObject(body) { json =>
+                    field(json, "recoveryFile") match
+                      case Some(_) =>
+                        string(json, "recoveryFile") match
+                          case Right(value) => service.importRecoveryFile(value)
+                          case Left(error)  => IO.pure(Left(error))
+                      case None    =>
+                        string(json, "passphrase") match
+                          case Right(value) => service.exportRecoveryFile(value.toCharArray)
+                          case Left(error)  => IO.pure(Left(error))
+                  }
+                }
+              }
+          } ~
+          path("recovery" / "restore") {
+            post {
+              entity(as[String]) { body =>
+                withObject(body) { json =>
+                  (string(json, "recoveryPhrase"), string(json, "newPassphrase")) match
+                    case (Right(phrase), Right(newPassphrase)) =>
+                      service.restoreInstance(phrase, newPassphrase, optionalField(json, "recoveryFile"))
+                    case (Left(error), _)                      => IO.pure(Left(error))
+                    case (_, Left(error))                      => IO.pure(Left(error))
+                }
+              }
+            }
+          } ~
+          path("instance" / "reset") {
+            post {
+              entity(as[String]) { body =>
+                withObject(body) { json =>
+                  string(json, "confirmation") match
+                    case Right(value) => service.resetInstance(value)
+                    case Left(error)  => IO.pure(Left(error))
                 }
               }
             }
@@ -207,6 +304,123 @@ final class HttpApi private ():
                 case Right(user) => completeResult(service.verifySafety(user).map(_.map(_ => ujson.Obj("ok" -> true))))
             }
           } ~
+          path("conversations" / Segment / "messages" / "delete-preview") { conversationRaw =>
+            get {
+              parameters("after".as[Long].?, "before".as[Long].?) { (after, before) =>
+                id(conversationRaw) match
+                  case Right(conversationId) => completeResult(service.previewMessageDeletion(conversationId, after, before))
+                  case Left(error)           => completeResult(IO.pure(Left(error)))
+              }
+            }
+          } ~
+          path("conversations" / Segment / "messages" / "delete") { conversationRaw =>
+            post {
+              entity(as[String]) { body =>
+                withObject(body) { json =>
+                  id(conversationRaw) match
+                    case Left(error)           => IO.pure(Left(error))
+                    case Right(conversationId) =>
+                      val propagate = optional(json, "propagate")(bool).map(_.getOrElse(true)).getOrElse(true)
+                      field(json, "messageId") match
+                        case Some(_) =>
+                          long(json, "messageId") match
+                            case Right(messageId) => service.deleteMessage(conversationId, messageId, propagate)
+                            case Left(error)      => IO.pure(Left(error))
+                        case None    =>
+                          (optional(json, "afterMs")(long), optional(json, "beforeMs")(long)) match
+                            case (Right(after), Right(before)) => service.deleteMessageRange(conversationId, after, before, propagate)
+                            case (Left(error), _)              => IO.pure(Left(error))
+                            case (_, Left(error))              => IO.pure(Left(error))
+                }
+              }
+            }
+          } ~
+          path("groups") {
+            get {
+              completeResult(service.groupsJson)
+            } ~
+              post {
+                entity(as[String]) { body =>
+                  withObject(body) { json =>
+                    string(json, "name") match
+                      case Right(name) => service.createGroup(name)
+                      case Left(error) => IO.pure(Left(error))
+                  }
+                }
+              }
+          } ~
+          path("groups" / Segment / "rename") { idRaw =>
+            post {
+              entity(as[String]) { body =>
+                withObject(body) { json =>
+                  (id(idRaw), string(json, "name")) match
+                    case (Right(groupId), Right(name)) => service.renameGroup(groupId, name)
+                    case (Left(error), _)              => IO.pure(Left(error))
+                    case (_, Left(error))              => IO.pure(Left(error))
+                }
+              }
+            }
+          } ~
+          path("groups" / Segment / "delete") { idRaw =>
+            post {
+              id(idRaw) match
+                case Right(groupId) => completeResult(service.deleteGroup(groupId))
+                case Left(error)    => completeResult(IO.pure(Left(error)))
+            }
+          } ~
+          path("groups" / Segment / "members") { idRaw =>
+            post {
+              entity(as[String]) { body =>
+                withObject(body) { json =>
+                  (
+                    id(idRaw),
+                    string(json, "userPub").flatMap(value => ByteVector.fromHex(value).toRight(ServiceError.BadRequest("userPub")))
+                  ) match
+                    case (Right(groupId), Right(user)) => service.addGroupMember(groupId, user)
+                    case (Left(error), _)              => IO.pure(Left(error))
+                    case (_, Left(error))              => IO.pure(Left(error))
+                }
+              }
+            }
+          } ~
+          path("groups" / Segment / "remove-member") { idRaw =>
+            post {
+              entity(as[String]) { body =>
+                withObject(body) { json =>
+                  (
+                    id(idRaw),
+                    string(json, "userPub").flatMap(value => ByteVector.fromHex(value).toRight(ServiceError.BadRequest("userPub")))
+                  ) match
+                    case (Right(groupId), Right(user)) => service.removeGroupMember(groupId, user)
+                    case (Left(error), _)              => IO.pure(Left(error))
+                    case (_, Left(error))              => IO.pure(Left(error))
+                }
+              }
+            }
+          } ~
+          path("deletions" / "pending") {
+            get {
+              completeResult(service.pendingCompanionDeletions)
+            }
+          } ~
+          path("deletions" / "confirm") {
+            post {
+              entity(as[String]) { body =>
+                withObject(body) { json =>
+                  deletionRequest(json, confirm = true, service)
+                }
+              }
+            }
+          } ~
+          path("deletions" / "dismiss") {
+            post {
+              entity(as[String]) { body =>
+                withObject(body) { json =>
+                  deletionRequest(json, confirm = false, service)
+                }
+              }
+            }
+          } ~
           path("conversations" / Segment / "messages") { conversationRaw =>
             get {
               parameter("limit".as[Int].?) { requested =>
@@ -227,7 +441,11 @@ final class HttpApi private ():
                           case Right(text) if text.trim.isEmpty || text.length > 65_536 =>
                             IO.pure(Left(ServiceError.BadRequest("message-body")))
                           case Right(text)                                              =>
-                            service.sendMessage(id, text).map(_.map(messageId => ujson.Obj("messageId" -> messageId)))
+                            val quoteId: Either[ServiceError, Option[Long]] = optional(json, "quoteMessageId")(long)
+                            quoteId match
+                              case Left(error)  => IO.pure(Left(error))
+                              case Right(value) =>
+                                service.sendMessage(id, text, value).map(_.map(messageId => ujson.Obj("messageId" -> messageId)))
                       }
                 }
               }
@@ -383,6 +601,32 @@ final class HttpApi private ():
     field(json, name) match
       case Some(ujson.Num(value)) if value.isWhole => Right(value.toLong)
       case _                                       => Left(ServiceError.BadRequest(name))
+
+  private def deletionRequest(json: Value, confirm: Boolean, service: AppService): IO[Either[ServiceError, Value]] =
+    val all = optional(json, "all")(bool).map(_.getOrElse(false)).getOrElse(false)
+    if all then
+      if confirm then service.confirmCompanionDeletion(ByteVector.empty, ByteVector.empty, 0L, all = true)
+      else service.dismissCompanionDeletion(ByteVector.empty, ByteVector.empty, 0L, all = true)
+    else
+      (string(json, "conversationId"), string(json, "devicePub"), long(json, "seq")) match
+        case (Right(conversationRaw), Right(deviceRaw), Right(seq)) =>
+          (ByteVector.fromHex(conversationRaw), ByteVector.fromHex(deviceRaw)) match
+            case (Some(conversation), Some(device)) if conversation.size == 32L && device.size == 32L =>
+              if confirm then service.confirmCompanionDeletion(conversation, device, seq, all = false)
+              else service.dismissCompanionDeletion(conversation, device, seq, all = false)
+            case _                                                                                    => IO.pure(Left(ServiceError.BadRequest("deletion-key")))
+        case _                                                      => IO.pure(Left(ServiceError.BadRequest("deletion-key")))
+
+  private def words(json: Value): Either[ServiceError, Vector[String]] =
+    field(json, "words") match
+      case Some(ujson.Arr(values)) if values.forall { case ujson.Str(_) => true; case _ => false } =>
+        Right(values.toVector.collect { case ujson.Str(value) => value })
+      case _                                                                                       => Left(ServiceError.BadRequest("words"))
+
+  private def optionalField(json: Value, name: String): Option[String] =
+    field(json, name) match
+      case Some(ujson.Str(value)) => Some(value)
+      case _                      => None
 
   private def field(json: Value, name: String): Option[Value] =
     json match

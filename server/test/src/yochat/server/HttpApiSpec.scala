@@ -61,6 +61,39 @@ class HttpApiSpec extends FunSuite:
     finally deleteTree(directory)
   }
 
+  test("recovery phrase is created once, confirmed, and unlocks the instance") {
+    val directory = Files.createTempDirectory("yochat-http-recovery-")
+    try
+      val program = for
+        relay  <- RelayServer.start(0)
+        server <- HttpServerFixture.start(directory, relay.port)
+      yield (relay, server)
+      program.use { case (_, server) =>
+        val base = s"http://127.0.0.1:${server.port}"
+        for
+          _       <- postJson(s"$base/api/unlock", ujson.Obj("passphrase" -> "correct horse battery staple"))
+          setup   <- postJson(s"$base/api/recovery/create", ujson.Obj())
+          words    = setup("words").arr.toVector.map(_.str)
+          positions = setup("positions").arr.toVector.map(_.num.toInt)
+          _        = assertEquals(words.size, 24)
+          _        = assertEquals(positions.size, 3)
+          confirmed <- postJson(
+                         s"$base/api/recovery/confirm",
+                         ujson.Obj("words" -> ujson.Arr(positions.map(index => ujson.Str(words(index)))*))
+                       )
+          _        = assertEquals(confirmed("confirmed").bool, true)
+          state    <- getJson(s"$base/api/session")
+          _        = assertEquals(state("recoveryPending").bool, false)
+          _        = assertEquals(state("recoveryFilePresent").bool, true)
+          _        <- postJson(s"$base/api/lock", ujson.Obj())
+          phrase    = words.mkString(" ")
+          reopened <- postJson(s"$base/api/unlock", ujson.Obj("recoveryPhrase" -> phrase))
+          _        = assertEquals(reopened("unlocked").bool, true)
+        yield ()
+      }.unsafeRunSync()
+    finally deleteTree(directory)
+  }
+
   test("device pairing endpoints create, list, and revoke a companion") {
     val directory    = Files.createTempDirectory("yochat-http-devices-")
     val companionKey = ExecutorTestSupport.edPair()

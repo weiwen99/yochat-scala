@@ -1,16 +1,10 @@
 package yochat.store
 
 import java.io.ByteArrayOutputStream
-import java.nio.{ByteBuffer, CharBuffer}
-import java.nio.charset.StandardCharsets
 import java.nio.file.Path
 import java.security.SecureRandom
 
-import scala.util.control.NonFatal
-
 import cats.effect.IO
-import org.bouncycastle.crypto.generators.Argon2BytesGenerator
-import org.bouncycastle.crypto.params.Argon2Parameters
 import scodec.bits.ByteVector
 
 import yochat.core.{Crypto, Key32, Nonce}
@@ -42,30 +36,32 @@ object KeyFile:
   def isPresent(path: Path): Boolean = SecureFiles.exists(path)
 
   def create(path: Path, passphrase: Array[Char]): IO[Either[StorageError, MasterKey]] =
+    MasterKey.random.flatMap(master => createWith(path, passphrase, master))
+
+  /** Wrap an existing master (used by recovery restore, which must not mint a second instance root). */
+  def createWith(path: Path, passphrase: Array[Char], master: MasterKey): IO[Either[StorageError, MasterKey]] =
     if isPresent(path) then IO.pure(Left(StorageError.WriteConflict))
     else
-      MasterKey.random.flatMap { master =>
-        IO.delay {
-          val salt   = randomBytes(SaltLength)
-          val nonce  = StoreCrypto.randomNonceUnsafe()
-          val params = DefaultParams
-          val header = headerBytes(params, salt)
-          val aad    = StoreCrypto.aad(AadDomain, header)
-          val key    = derive(passphrase, params, salt)
-          key.flatMap { kek =>
-            Crypto.aeadSeal(kek, nonce, aad, master.bytes).left.map(_ => StorageError.StorageFailure).map { ciphertext =>
-              val file = header ++ nonce.bytes ++ ciphertext
-              (file, master)
-            }
+      IO.delay {
+        val salt   = randomBytes(SaltLength)
+        val nonce  = StoreCrypto.randomNonceUnsafe()
+        val params = DefaultParams
+        val header = headerBytes(params, salt)
+        val aad    = StoreCrypto.aad(AadDomain, header)
+        val key    = derive(passphrase, params, salt)
+        key.flatMap { kek =>
+          Crypto.aeadSeal(kek, nonce, aad, master.bytes).left.map(_ => StorageError.StorageFailure).map { ciphertext =>
+            val file = header ++ nonce.bytes ++ ciphertext
+            (file, master)
           }
-        }.flatMap {
-          case Left(error)  => IO.pure(Left(error))
-          case Right(value) =>
-            SecureFiles.writePrivate(path, value._1.toArray).attempt.map {
-              case Right(_) => Right(value._2)
-              case Left(_)  => Left(StorageError.StorageFailure)
-            }
         }
+      }.flatMap {
+        case Left(error)  => IO.pure(Left(error))
+        case Right(value) =>
+          SecureFiles.writePrivate(path, value._1.toArray).attempt.map {
+            case Right(_) => Right(value._2)
+            case Left(_)  => Left(StorageError.StorageFailure)
+          }
       }
 
   def unlock(path: Path, passphrase: Array[Char]): IO[Either[StorageError, MasterKey]] =
@@ -109,25 +105,11 @@ object KeyFile:
     if valid then Right(()) else Left(StorageError.UnlockFailed)
 
   private def validate(params: Params): Either[StorageError, Params] =
-    val memoryValid     = params.memoryKiB >= 16 * 1024 && params.memoryKiB <= 256 * 1024
-    val iterationsValid = params.iterations >= 1 && params.iterations <= 10
-    val parallelValid   = params.parallelism >= 1 && params.parallelism <= 4
-    if memoryValid && iterationsValid && parallelValid then Right(params) else Left(StorageError.UnlockFailed)
+    if Kdf.valid(Kdf.Params(params.memoryKiB, params.iterations, params.parallelism)) then Right(params)
+    else Left(StorageError.UnlockFailed)
 
   private def derive(passphrase: Array[Char], params: Params, salt: ByteVector): Either[StorageError, Key32] =
-    val output = new Array[Byte](32)
-    try
-      val builder   = new Argon2Parameters.Builder(Argon2Parameters.ARGON2_id)
-        .withVersion(Argon2Parameters.ARGON2_VERSION_13)
-        .withMemoryAsKB(params.memoryKiB)
-        .withIterations(params.iterations)
-        .withParallelism(params.parallelism)
-        .withSalt(salt.toArray)
-      val generator = new Argon2BytesGenerator()
-      generator.init(builder.build())
-      generator.generateBytes(passphraseBytes(passphrase), output)
-      Key32.from(ByteVector.view(output)).left.map(_ => StorageError.UnlockFailed)
-    catch case NonFatal(_) => Left(StorageError.UnlockFailed)
+    Kdf.derive(passphrase, Kdf.Params(params.memoryKiB, params.iterations, params.parallelism), salt)
 
   private def headerBytes(params: Params, salt: ByteVector): ByteVector =
     val out = new ByteArrayOutputStream(HeaderLength)
@@ -140,22 +122,12 @@ object KeyFile:
     out.write(salt.toArray)
     ByteVector.view(out.toByteArray)
 
-  private def passphraseBytes(passphrase: Array[Char]): Array[Byte] =
-    val buffer = StandardCharsets.UTF_8.encode(CharBuffer.wrap(passphrase))
-    val out    = new Array[Byte](buffer.remaining())
-    buffer.get(out)
-    out
-
   private def randomBytes(length: Int): ByteVector =
     val bytes = new Array[Byte](length)
     Random.nextBytes(bytes)
     ByteVector.view(bytes)
 
-  private def u32(value: Long): Array[Byte] =
-    ByteBuffer.allocate(4).putInt(value.toInt).array()
+  private def u32(value: Long): Array[Byte] = Kdf.u32(value)
 
   private def u32(value: ByteVector, offset: Int): Either[StorageError, Long] =
-    if offset < 0 || offset + 4 > value.size then Left(StorageError.UnlockFailed)
-    else
-      val number = ByteBuffer.wrap(value.slice(offset, offset + 4).toArray).getInt.toLong & 0xffffffffL
-      Right(number)
+    Kdf.u32(value, offset).left.map(_ => StorageError.UnlockFailed)

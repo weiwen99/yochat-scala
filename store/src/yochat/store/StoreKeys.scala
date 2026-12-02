@@ -23,6 +23,12 @@ final class StoreKeys private (master: MasterKey):
   val peerDeviceListKey: Key32 =
     derive(database.bytes, ByteVector.empty, Crypto.ascii("yochat-store/peer-device-list/v1"))
 
+  val quoteKey: Key32 =
+    derive(database.bytes, ByteVector.empty, Crypto.ascii("yochat-store/message-quote/v1"))
+
+  val groupKey: Key32 =
+    derive(database.bytes, ByteVector.empty, Crypto.ascii("yochat-store/contact-group/v1"))
+
   def identityKey: Key32 = identity
 
   def stateKey(sessionId: SessionId): Key32 =

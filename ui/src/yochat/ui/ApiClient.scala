@@ -102,6 +102,62 @@ final class ApiClient:
       loadSession()
     }
 
+  def unlockWithPhrase(phrase: String): Future[Unit] =
+    post("/api/unlock", ujson.Obj("recoveryPhrase" -> phrase)).map { _ =>
+      error.set(None)
+      loadSession()
+    }
+
+  final case class RecoverySetup(words: Vector[String], positions: Vector[Int])
+
+  def createRecovery(): Future[RecoverySetup] =
+    post("/api/recovery/create", ujson.Obj()).map { value =>
+      val words     = value.obj
+        .get("words")
+        .collect { case ujson.Arr(items) => items.toVector.collect { case ujson.Str(word) => word } }
+        .getOrElse(Vector.empty)
+      val positions = value.obj
+        .get("positions")
+        .collect { case ujson.Arr(items) => items.toVector.collect { case ujson.Num(number) => number.toInt } }
+        .getOrElse(Vector.empty)
+      RecoverySetup(words, positions)
+    }
+
+  def confirmRecovery(words: Seq[String]): Future[Unit] =
+    post("/api/recovery/confirm", ujson.Obj("words" -> ujson.Arr(words.map(ujson.Str.apply)*))).map(_ => loadSession())
+
+  def ackRecovery(passphrase: String): Future[Unit] =
+    post("/api/recovery/ack", ujson.Obj("passphrase" -> passphrase)).map(_ => loadSession())
+
+  def revealRecovery(passphrase: String): Future[Vector[String]] =
+    post("/api/recovery/reveal", ujson.Obj("passphrase" -> passphrase)).map { value =>
+      value.obj
+        .get("words")
+        .collect { case ujson.Arr(items) => items.toVector.collect { case ujson.Str(word) => word } }
+        .getOrElse(Vector.empty)
+    }
+
+  def exportRecovery(passphrase: String): Future[String] =
+    post("/api/recovery/file", ujson.Obj("passphrase" -> passphrase)).map { value =>
+      value.obj.get("recoveryFile").collect { case ujson.Str(encoded) => encoded }.getOrElse("")
+    }
+
+  def importRecoveryFile(encoded: String): Future[Unit] =
+    post("/api/recovery/file", ujson.Obj("recoveryFile" -> encoded)).map(_ => ())
+
+  def restoreInstance(phrase: String, newPassphrase: String, recoveryFile: Option[String]): Future[Unit] =
+    post(
+      "/api/recovery/restore",
+      ujson.Obj(
+        "recoveryPhrase" -> phrase,
+        "newPassphrase"  -> newPassphrase,
+        "recoveryFile"   -> recoveryFile.getOrElse("")
+      )
+    ).map(_ => loadSession())
+
+  def resetInstance(confirmation: String): Future[Unit] =
+    post("/api/instance/reset", ujson.Obj("confirmation" -> confirmation)).map(_ => loadSession())
+
   def lock(): Unit =
     post("/api/lock", ujson.Obj()).onComplete {
       case Success(_)    =>
@@ -214,14 +270,80 @@ final class ApiClient:
       Json.bool(value, "blockRecordKept").getOrElse(false)
     }
 
-  def sendMessage(conversationId: String, body: String): Future[Unit] =
-    post(s"/api/conversations/$conversationId/messages", ujson.Obj("body" -> body)).map { _ =>
+  def startRekey(sessionId: String): Future[Unit] =
+    post(s"/api/rekey/$sessionId", ujson.Obj()).map(_ => ())
+
+  def deleteMessage(conversationId: String, messageId: Long, propagate: Boolean): Future[Unit] =
+    post(
+      s"/api/conversations/$conversationId/messages/delete",
+      ujson.Obj("messageId" -> messageId, "propagate" -> propagate)
+    ).map(_ => loadMessages(conversationId))
+
+  def previewDeletion(conversationId: String, afterMs: Option[Long], beforeMs: Option[Long]): Future[(Int, Option[Long], Option[Long])] =
+    val query = (afterMs.map(value => s"after=$value").toVector ++ beforeMs.map(value => s"before=$value").toVector).mkString("&")
+    request("GET", s"/api/conversations/$conversationId/messages/delete-preview" + (if query.isEmpty then "" else s"?$query"), None).map {
+      value =>
+        val count = value.obj.get("count").collect { case ujson.Num(number) => number.toInt }.getOrElse(0)
+        val first = value.obj.get("firstAt").collect { case ujson.Num(number) => number.toLong }
+        val last  = value.obj.get("lastAt").collect { case ujson.Num(number) => number.toLong }
+        (count, first, last)
+    }
+
+  def deleteRange(conversationId: String, afterMs: Option[Long], beforeMs: Option[Long], propagate: Boolean): Future[Unit] =
+    val body = ujson.Obj("propagate" -> propagate, "deleteAll" -> (afterMs.isEmpty && beforeMs.isEmpty))
+    afterMs.foreach(value => body("afterMs") = value)
+    beforeMs.foreach(value => body("beforeMs") = value)
+    post(s"/api/conversations/$conversationId/messages/delete", body).map(_ => loadMessages(conversationId))
+
+  def createGroup(name: String): Future[Unit] =
+    post("/api/groups", ujson.Obj("name" -> name)).map(_ => loadSession())
+
+  def renameGroup(id: String, name: String): Future[Unit] =
+    post(s"/api/groups/$id/rename", ujson.Obj("name" -> name)).map(_ => loadSession())
+
+  def deleteGroup(id: String): Future[Unit] =
+    post(s"/api/groups/$id/delete", ujson.Obj()).map(_ => loadSession())
+
+  def addGroupMember(id: String, userPub: String): Future[Unit] =
+    post(s"/api/groups/$id/members", ujson.Obj("userPub" -> userPub)).map(_ => loadSession())
+
+  def removeGroupMember(id: String, userPub: String): Future[Unit] =
+    post(s"/api/groups/$id/remove-member", ujson.Obj("userPub" -> userPub)).map(_ => loadSession())
+
+  def pendingDeletions(): Future[Vector[PendingDeletion]] =
+    request("GET", "/api/deletions/pending", None).map { value =>
+      value.obj
+        .get("pending")
+        .collect { case ujson.Arr(items) =>
+          items.toVector.flatMap { item =>
+            for
+              conversation <- item.obj.get("conversationId").collect { case ujson.Str(text) => text }
+              device       <- item.obj.get("devicePub").collect { case ujson.Str(text) => text }
+              seq          <- item.obj.get("seq").collect { case ujson.Num(number) => number.toLong }
+            yield PendingDeletion(conversation, device, seq)
+          }
+        }
+        .getOrElse(Vector.empty)
+    }
+
+  def settleDeletion(pending: PendingDeletion, confirm: Boolean, all: Boolean): Future[Unit] =
+    post(
+      if confirm then "/api/deletions/confirm" else "/api/deletions/dismiss",
+      ujson.Obj(
+        "conversationId" -> pending.conversationId,
+        "devicePub"      -> pending.devicePub,
+        "seq"            -> pending.seq,
+        "all"            -> all
+      )
+    ).map(_ => loadSession())
+
+  def sendMessage(conversationId: String, body: String, quoteMessageId: Option[Long] = None): Future[Unit] =
+    val payload = ujson.Obj("body" -> body)
+    quoteMessageId.foreach(value => payload("quoteMessageId") = value)
+    post(s"/api/conversations/$conversationId/messages", payload).map { _ =>
       loadMessages(conversationId)
       ()
     }
-
-  def startRekey(sessionId: String): Future[Unit] =
-    post(s"/api/rekey/$sessionId", ujson.Obj()).map(_ => ())
 
   def search(query: String, limit: Int = 20): Future[SearchResults] =
     request("GET", s"/api/search?q=${java.net.URLEncoder.encode(query, "UTF-8")}&limit=$limit", None).map(Json.parseSearch)

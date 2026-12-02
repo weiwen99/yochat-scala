@@ -216,3 +216,4 @@ object CompanionView:
       case MessageState.Received  => "received"
       case MessageState.Failed    => "failed"
       case MessageState.Delivered => "delivered"
+      case MessageState.Deleted   => "deleted"

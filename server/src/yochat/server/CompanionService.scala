@@ -37,6 +37,42 @@ final class CompanionService private (
   def messagesJson(conversationId: ByteVector, limit: Int): IO[Either[ServiceError, Value]] =
     CompanionView.messagesJson(store, conversationId, limit).map(_.left.map(error => ServiceError.StoreFailed(error.code)))
 
+  def pendingDeletionsJson: IO[Either[ServiceError, Value]] =
+    store.pendingCompanionDeletions.map {
+      case Left(error)   => Left(ServiceError.StoreFailed(error.code))
+      case Right(values) =>
+        Right(
+          ujson.Obj(
+            "pending" -> ujson.Arr(values.map { entry =>
+              ujson.Obj(
+                "conversationId" -> entry.conversationId.toHex,
+                "devicePub"      -> entry.devicePub.toHex,
+                "seq"            -> entry.seq,
+                "receivedAt"     -> entry.receivedAt
+              )
+            }*)
+          )
+        )
+    }
+
+  def settleDeletion(
+    conversationId: ByteVector,
+    devicePub: ByteVector,
+    seq: Long,
+    confirm: Boolean,
+    all: Boolean
+  ): IO[Either[ServiceError, Value]] =
+    val action =
+      if all then
+        if confirm then store.confirmAllCompanionDeletions.map(_.map(_ => 0))
+        else store.dismissAllCompanionDeletions.map(_.map(_ => 0))
+      else if confirm then store.confirmCompanionDeletion(conversationId, devicePub, seq).map(_.map(value => if value then 1 else 0))
+      else store.dismissCompanionDeletion(conversationId, devicePub, seq).map(_.map(value => if value then 1 else 0))
+    action.map {
+      case Left(error)  => Left(ServiceError.StoreFailed(error.code))
+      case Right(count) => Right(ujson.Obj("settled" -> count))
+    }
+
   def close: IO[Unit] = fiber.cancel *> requestFiber.cancel *> releaseRelay
 
 object CompanionService:

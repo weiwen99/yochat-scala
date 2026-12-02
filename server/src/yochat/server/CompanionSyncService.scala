@@ -123,6 +123,7 @@ final class CompanionSyncService(
       contacts      <- IO.pure(value.obj.get("contacts").map(asArray).getOrElse(Vector.empty))
       conversations <- IO.pure(value.obj.get("conversations").map(asArray).getOrElse(Vector.empty))
       messages      <- IO.pure(value.obj.get("messages").map(asArray).getOrElse(Vector.empty))
+      groups        <- IO.pure(value.obj.get("groups").map(asArray).getOrElse(Vector.empty))
       result        <- contacts.foldLeft(IO.pure[Either[String, Unit]](Right(()))) { (acc, json) =>
                          acc.flatMap {
                            case Left(error) => IO.pure(Left(error))
@@ -140,6 +141,9 @@ final class CompanionSyncService(
                            }
       result        <- result match
                          case Left(error) => IO.pure(Left(error))
+                         case Right(_)    => applyGroups(groups)
+      result        <- result match
+                         case Left(error) => IO.pure(Left(error))
                          case Right(_)    =>
                            messages.foldLeft(IO.pure[Either[String, Unit]](Right(()))) { (acc, json) =>
                              acc.flatMap {
@@ -148,6 +152,24 @@ final class CompanionSyncService(
                              }
                            }
     yield result
+
+  private def applyGroups(values: Vector[Value]): IO[Either[String, Unit]] =
+    val parsed = values.flatMap { json =>
+      (
+        parseHex(json, "id").toOption.filter(_.size == 32L),
+        string(json, "name"),
+        long(json, "version"),
+        json.obj.get("members").collect { case ujson.Arr(items) =>
+          items.toVector.flatMap(item =>
+            item.strOpt.flatMap(value => ByteVector.fromHex(value)).flatMap(raw => yochat.core.Ed25519Public.from(raw).toOption)
+          )
+        }
+      ) match
+        case (Some(id), Some(name), Some(version), Some(members)) => Some((id, name, version, members))
+        case _                                                    => None
+    }
+    if parsed.size != values.size then IO.pure(Left("group"))
+    else IO.realTime.flatMap(now => store.mergeContactGroups(parsed, now.toMillis).map(mapStore))
 
   private def applyContact(json: Value): IO[Either[String, Unit]] =
     parseHex(json, "userPub").flatMap(Ed25519Public.from(_).left.map(_ => "user-pub")) match
@@ -196,7 +218,12 @@ final class CompanionSyncService(
                             case (Right(authorPub), Right(devicePub)) =>
                               val seq       = long(json, "seq").getOrElse(0L)
                               val createdAt = long(json, "createdAt").getOrElse(0L)
+                              val deleted   = bool(json, "deleted").getOrElse(false)
                               if manifest.covers(ManifestKey(conv, authorPub, devicePub), seq) then IO.pure(Right(()))
+                              else if deleted then
+                                IO.realTime
+                                  .flatMap(now => store.recordCompanionDeletion(conv, devicePub.bytes, seq, now.toMillis))
+                                  .map(mapStore)
                               else
                                 val key = LogicalKey(conv, devicePub, seq)
                                 store

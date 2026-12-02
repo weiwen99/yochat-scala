@@ -21,7 +21,16 @@ enum AppEvent:
   case Unlock(identity: LocalIdentity, nowMs: Long, idleTimeoutMs: Long)
   case Lock
   case IdleTimeout(nowMs: Long)
-  case UserSend(messageId: Long, conversationId: ByteVector, body: ByteVector, nonce: Nonce, nowMs: Long, s2bEnabled: Boolean = false)
+
+  case UserSend(
+    messageId: Long,
+    conversationId: ByteVector,
+    body: ByteVector,
+    nonce: Nonce,
+    nowMs: Long,
+    s2bEnabled: Boolean = false,
+    quote: Option[yochat.core.QuoteRef] = None
+  )
   case PersistOutboundSucceeded(messageId: Long, generation: Long, nowMs: Long)
   case PersistOutboundFailed(messageId: Long, generation: Long, nowMs: Long)
   case RebindOutgoing(messageId: Long, newSessionId: SessionId, nonce: Nonce)
@@ -30,6 +39,7 @@ enum AppEvent:
   case RecoverRekey(oldSessionId: SessionId, nonce: Nonce, nowMs: Long)
   case RekeyConfirmRetry(oldSessionId: SessionId, nonce: Nonce, nowMs: Long)
   case Pump(nowMs: Long)
+  case DeleteOutgoing(messageId: Long)
   case SendSucceeded(messageId: Long, generation: Long)
   case SendFailed(messageId: Long, generation: Long, nowMs: Long)
   case TimerFired(timer: TimerId, generation: Long, nowMs: Long)

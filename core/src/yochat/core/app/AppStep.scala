@@ -57,7 +57,7 @@ object Application:
         state.idleDeadline match
           case Some(deadline) if nowMs >= deadline => lock(state)
           case _                                   => (state, Vector.empty)
-      case AppEvent.UserSend(messageId, conversationId, body, nonce, nowMs, s2bEnabled)                 =>
+      case AppEvent.UserSend(messageId, conversationId, body, nonce, nowMs, s2bEnabled, quote)          =>
         if state.outgoing.size >= AppLimits.MaxOutgoing then (state, Vector(AppEffect.Notify(Notification.QueueFull)))
         else
           (for
@@ -79,7 +79,7 @@ object Application:
                   )
                   .toOption
               else None
-            envelope   <- outboundPayload(identity, contact, body, session.nextSeq, stamp)
+            envelope   <- outboundPayload(identity, contact, body, session.nextSeq, stamp, quote)
             encrypted  <-
               Ratchet
                 .encryptUser(session.state, identity.device.publicKey, identity.device.privateKey, session.nextSeq, nonce, envelope)
@@ -99,7 +99,8 @@ object Application:
               generation = generation,
               state = OutgoingState.Persisting,
               attempts = 0,
-              order = stamp
+              order = stamp,
+              quote = quote
             )
             val nextSession         = session.copy(state = nextRatchet, nextSeq = session.nextSeq + 1L)
             val nextClock           = stamp.fold(clock)(value => clock.observe(value, identity.device.publicKey, session.nextSeq))
@@ -311,7 +312,7 @@ object Application:
             if isDirectPredecessor(state, message.sessionId, newSessionId)
             contact   <- state.contacts.get(session.state.peerUserPub)
             if relationshipUsable(contact)
-            envelope  <- outboundPayload(identity, contact, message.body, message.seq, message.order)
+            envelope  <- outboundPayload(identity, contact, message.body, message.seq, message.order, message.quote)
             encrypted <-
               Ratchet.encryptUser(session.state, identity.device.publicKey, identity.device.privateKey, message.seq, nonce, envelope).toOption
           yield
@@ -372,6 +373,21 @@ object Application:
               case Some(message) => failRebind(state, message)
               case None          => (state, Vector.empty)
           )
+      case AppEvent.DeleteOutgoing(messageId)                                                           =>
+        state.outgoing.get(messageId) match
+          case None        => (state, Vector.empty)
+          case Some(value) =>
+            val cancelled = state.timers.keys
+              .filter(timer =>
+                timer match
+                  case TimerId.Message(_, id) => id == messageId
+                  case _                      => false
+              )
+              .toVector
+            (
+              state.copy(outgoing = state.outgoing - messageId, timers = state.timers -- cancelled),
+              cancelled.map(AppEffect.CancelTimer.apply)
+            )
       case AppEvent.SendSucceeded(messageId, generation)                                                =>
         if state.connection != ConnectionState.Online || !state.lock.isUnlocked then (state, Vector.empty)
         else
@@ -1122,7 +1138,8 @@ object Application:
     contact: AppContact,
     body: ByteVector,
     seq: Long,
-    order: Option[OrderStamp]
+    order: Option[OrderStamp],
+    quote: Option[yochat.core.QuoteRef]
   ): Option[ByteVector] =
     val binding: Option[Option[DataBinding]] =
       if seq == 1L then
@@ -1133,7 +1150,7 @@ object Application:
             .map(safety => Some(DataBinding(contact.channelAccount, peer, safety.digits)))
         }
       else Some(None)
-    binding.flatMap(value => DataPayload.encode(DataPayload(value, body, order)).toOption)
+    binding.flatMap(value => DataPayload.encode(DataPayload(value, body, order, quote)).toOption)
 
   private def matchOutgoing(
     state: AppState,
@@ -1369,7 +1386,8 @@ object Application:
                 frame.header.seq,
                 payload.body,
                 frame,
-                payload.order
+                payload.order,
+                payload.quote
               )
             val inbound                        = conversation.accept(message)
             val effectiveActive                =

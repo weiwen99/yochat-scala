@@ -26,6 +26,23 @@ class OutboxSpec extends FunSuite:
     assertEquals(online.outgoing(1L).attempts, 2)
   }
 
+  test("DeleteOutgoing removes the message and cancels its timers so nothing is retried") {
+    val peers               = AppTestSupport.connected
+    val conversation        = peers.aliceState.sessions.values.head.conversationId
+    val (persisting, _)     = Application.step(peers.aliceState, AppEvent.UserSend(9L, conversation, Crypto.text("body"), TestKeys.nonce(9), 0L))
+    val generation          = persisting.outgoing(9L).generation
+    val (sent, _)           = Application.step(persisting, AppEvent.PersistOutboundSucceeded(9L, generation, 1L))
+    val (deleted, effects)  = Application.step(sent, AppEvent.DeleteOutgoing(9L))
+    assert(!deleted.outgoing.contains(9L))
+    assert(!deleted.timers.keys.exists {
+      case TimerId.Message(_, id) => id == 9L
+      case _                      => false
+    })
+    assert(effects.exists { case AppEffect.CancelTimer(_) => true; case _ => false })
+    val (_, afterTimer)      = Application.step(deleted, AppEvent.TimerFired(TimerId.Message(TimerKind.Delivery, 9L), generation, 2L))
+    assert(!afterTimer.exists { case AppEffect.SendWire(_, 9L, _, _) => true; case _ => false })
+  }
+
   test("Q3: retry is bounded and the final failure is notified") {
     val peers                      = AppTestSupport.connected
     val conversation               = peers.aliceState.sessions.values.head.conversationId

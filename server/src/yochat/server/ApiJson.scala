@@ -39,11 +39,13 @@ object ApiJson:
     val loaded        = for
       blockedRows    <- store.listBlockedPeers
       contactRecords <- store.listContacts
-    yield (blockedRows, contactRecords)
+      groupRecords   <- store.listContactGroups
+    yield (blockedRows, contactRecords, groupRecords)
     loaded.flatMap {
-      case (Left(error), _)                            => IO.pure(Left(error))
-      case (_, Left(error))                            => IO.pure(Left(error))
-      case (Right(blockedRows), Right(contactRecords)) =>
+      case (Left(error), _, _)                                              => IO.pure(Left(error))
+      case (_, Left(error), _)                                              => IO.pure(Left(error))
+      case (_, _, Left(error))                                              => IO.pure(Left(error))
+      case (Right(blockedRows), Right(contactRecords), Right(groupRecords)) =>
         val blocked   = blockedSet(blockedRows)
         val recreated = contactRecords.map(record => record.userPub -> record.data.recreated).toMap
         for
@@ -59,6 +61,14 @@ object ApiJson:
             "notification"  -> (if state.lock.isUnlocked then
                                  lastNotification.map(value => ujson.Str(notificationCode(value))).getOrElse(ujson.Null)
                                else ujson.Null),
+            "groups"        -> ujson.Arr(groupRecords.map { group =>
+              ujson.Obj(
+                "id"      -> group.id.toHex,
+                "name"    -> group.name,
+                "version" -> group.version,
+                "members" -> ujson.Arr(group.members.map(member => ujson.Str(member.bytes.toHex))*)
+              )
+            }*),
             "lock"          -> ujson.Obj(
               "locked"     -> !state.lock.isUnlocked,
               "generation" -> state.lock.value
@@ -98,10 +108,18 @@ object ApiJson:
       (lamport, record.devicePub.bytes.toHex, record.seq, record.id)
     }
 
-  def messages(records: List[MessageRecord], localUser: ByteVector): Value =
-    ujson.Arr(records.map(messageJson(_, localUser))*)
+  def messages(
+    records: List[MessageRecord],
+    localUser: ByteVector,
+    quotes: Map[Long, yochat.store.MessageQuoteRecord] = Map.empty
+  ): Value =
+    ujson.Arr(records.map(messageJson(_, localUser, quotes))*)
 
-  def messageJson(record: MessageRecord, localUser: ByteVector): Value =
+  def messageJson(
+    record: MessageRecord,
+    localUser: ByteVector,
+    quotes: Map[Long, yochat.store.MessageQuoteRecord] = Map.empty
+  ): Value             =
     ujson.Obj(
       "id"             -> record.id,
       "conversationId" -> record.conversationId.toHex,
@@ -109,7 +127,17 @@ object ApiJson:
       "body"           -> decodeBody(record.body),
       "state"          -> messageState(record.state),
       "createdAt"      -> record.createdAt,
-      "seq"            -> record.seq
+      "seq"            -> record.seq,
+      "quote"          -> quotes
+        .get(record.id)
+        .map { quote =>
+          ujson.Obj(
+            "excerpt" -> quote.excerpt,
+            "device"  -> quote.quotedDevicePub.toHex,
+            "seq"     -> quote.quotedSeq
+          )
+        }
+        .getOrElse(ujson.Null)
     )
 
   def invitation(invitation: Invitation): Value =
@@ -382,6 +410,7 @@ object ApiJson:
       case MessageState.Received  => "received"
       case MessageState.Failed    => "failed"
       case MessageState.Delivered => "delivered"
+      case MessageState.Deleted   => "deleted"
 
   private def notificationCode(notification: Notification): String =
     notification match

@@ -114,7 +114,11 @@ final case class AppState(
   invitations: Vector[Invitation],
   sessions: Vector[Session],
   blockedPeers: Vector[BlockedPeer] = Vector.empty,
-  lateArrival: Option[LateArrival] = None
+  lateArrival: Option[LateArrival] = None,
+  groups: Vector[ContactGroup] = Vector.empty,
+  recoveryPending: Boolean = false,
+  recoveryFilePresent: Boolean = false,
+  recoveryRestored: Boolean = false
 ):
 
   def contactFor(conversation: Conversation): Option[Contact] =
@@ -141,8 +145,18 @@ object AppState:
     invitations = Vector.empty,
     sessions = Vector.empty,
     blockedPeers = Vector.empty,
-    lateArrival = None
+    lateArrival = None,
+    groups = Vector.empty,
+    recoveryPending = false,
+    recoveryFilePresent = false,
+    recoveryRestored = false
   )
+
+final case class QuoteRef(excerpt: String, device: String, seq: Long)
+
+final case class PendingDeletion(conversationId: String, devicePub: String, seq: Long)
+
+final case class ContactGroup(id: String, name: String, version: Long, members: Vector[String])
 
 final case class ChatMessage(
   id: Long,
@@ -151,7 +165,8 @@ final case class ChatMessage(
   body: String,
   state: String,
   createdAt: Long,
-  seq: Long
+  seq: Long,
+  quote: Option[QuoteRef] = None
 )
 
 object Json:
@@ -171,8 +186,20 @@ object Json:
       invitations = array(value, "invitations").flatMap(parseInvitation),
       sessions = array(value, "sessions").flatMap(parseSession),
       blockedPeers = array(value, "blockedPeers").flatMap(parseBlockedPeer),
-      lateArrival = field(value, "lateArrival").flatMap(parseLateArrival)
+      lateArrival = field(value, "lateArrival").flatMap(parseLateArrival),
+      groups = array(value, "groups").flatMap(parseGroup),
+      recoveryPending = bool(value, "recoveryPending").getOrElse(false),
+      recoveryFilePresent = bool(value, "recoveryFilePresent").getOrElse(false),
+      recoveryRestored = bool(value, "recoveryRestored").getOrElse(false)
     )
+
+  private def parseGroup(value: Value): Option[ContactGroup] =
+    for
+      id      <- string(value, "id")
+      name    <- string(value, "name")
+      version <- long(value, "version")
+      members  = array(value, "members").collect { case ujson.Str(member) => member }
+    yield ContactGroup(id, name, version, members)
 
   def parseDevices(value: Value): Vector[Device] =
     array(value, "devices").flatMap { item =>
@@ -345,8 +372,16 @@ object Json:
       body,
       string(value, "state").getOrElse("received"),
       long(value, "createdAt").getOrElse(0L),
-      long(value, "seq").getOrElse(0L)
+      long(value, "seq").getOrElse(0L),
+      field(value, "quote").flatMap(parseQuote)
     )
+
+  private def parseQuote(value: Value): Option[QuoteRef] =
+    for
+      excerpt <- string(value, "excerpt")
+      device  <- string(value, "device")
+      seq     <- long(value, "seq")
+    yield QuoteRef(excerpt, device, seq)
 
   def field(value: Value, name: String): Option[Value] =
     value match

@@ -33,13 +33,15 @@ final class DeviceSyncService(
       orders   <- store.listAllMessageOrders
       contacts <- store.listContactsForSync
       blocked  <- store.listBlockedPeers
-      result   <- (syncSeqs, snapshot, orders, contacts, blocked) match
-                    case (Left(error), _, _, _, _)                                                            => IO.pure(Left(error.code))
-                    case (_, Left(error), _, _, _)                                                            => IO.pure(Left(error.code))
-                    case (_, _, Left(error), _, _)                                                            => IO.pure(Left(error.code))
-                    case (_, _, _, Left(error), _)                                                            => IO.pure(Left(error.code))
-                    case (_, _, _, _, Left(error))                                                            => IO.pure(Left(error.code))
-                    case (Right(seqs), Right(value), Right(orderMap), Right(contactRows), Right(blockedRows)) =>
+      groups   <- store.listContactGroups
+      result   <- (syncSeqs, snapshot, orders, contacts, blocked, groups) match
+                    case (Left(error), _, _, _, _, _)                                                                           => IO.pure(Left(error.code))
+                    case (_, Left(error), _, _, _, _)                                                                           => IO.pure(Left(error.code))
+                    case (_, _, Left(error), _, _, _)                                                                           => IO.pure(Left(error.code))
+                    case (_, _, _, Left(error), _, _)                                                                           => IO.pure(Left(error.code))
+                    case (_, _, _, _, Left(error), _)                                                                           => IO.pure(Left(error.code))
+                    case (_, _, _, _, _, Left(error))                                                                           => IO.pure(Left(error.code))
+                    case (Right(seqs), Right(value), Right(orderMap), Right(contactRows), Right(blockedRows), Right(groupRows)) =>
                       val blockedSet = blockedRows.map(_.userPub).toSet
                       val candidates = value.messages.values.flatten
                         .flatMap(message => seqs.get(message.id).map(seq => message -> seq))
@@ -53,6 +55,7 @@ final class DeviceSyncService(
                       val base       = ujson.Obj(
                         "contacts"      -> ujson.Arr(contactRows.map(contactJson(_, blockedSet))*),
                         "conversations" -> ujson.Arr(value.conversations.map(conversationJson)*),
+                        "groups"        -> ujson.Arr(groupRows.map(groupJson)*),
                         "messages"      -> ujson.Arr()
                       )
                       val baseSize   = ujson.write(base).getBytes("UTF-8").length
@@ -68,6 +71,7 @@ final class DeviceSyncService(
                       val records    = ujson.Obj(
                         "contacts"      -> base("contacts"),
                         "conversations" -> base("conversations"),
+                        "groups"        -> base("groups"),
                         "messages"      -> ujson.Arr(selected.map { case (message, seq) =>
                           messageJson(message, seq, orderMap.get(LogicalKey(message.conversationId, message.devicePub, message.seq)))
                         }*)
@@ -121,6 +125,14 @@ final class DeviceSyncService(
       "blocked"            -> blocked.contains(record.userPub)
     )
 
+  private def groupJson(record: yochat.store.ContactGroupRecord): ujson.Value =
+    ujson.Obj(
+      "id"      -> record.id.toHex,
+      "name"    -> record.name,
+      "version" -> record.version,
+      "members" -> ujson.Arr(record.members.map(member => ujson.Str(member.bytes.toHex))*)
+    )
+
   private def conversationJson(record: ConversationRecord): ujson.Value =
     ujson.Obj(
       "id"          -> record.id.toHex,
@@ -129,19 +141,22 @@ final class DeviceSyncService(
     )
 
   private def messageJson(record: MessageRecord, syncSeq: Long, order: Option[OrderStamp]): ujson.Value =
-    ujson.Obj(
+    val deleted = record.state == MessageState.Deleted
+    val base    = ujson.Obj(
       "sourceId"       -> record.id,
       "conversationId" -> record.conversationId.toHex,
       "authorPub"      -> record.authorPub.bytes.toHex,
       "devicePub"      -> record.devicePub.bytes.toHex,
       "seq"            -> record.seq,
-      "body"           -> new String(record.body.toArray, "UTF-8"),
+      "deleted"        -> deleted,
       "state"          -> stateCode(record.state),
       "createdAt"      -> record.createdAt,
       "syncSeq"        -> syncSeq,
       "lamport"        -> order.map(_.lamport).getOrElse(record.seq),
       "deps"           -> ujson.Arr(order.toVector.flatMap(_.deps).map(dep => ujson.Arr(ujson.Str(dep.device.bytes.toHex), ujson.Num(dep.seq.toDouble)))*)
     )
+    if !deleted then base("body") = new String(record.body.toArray, "UTF-8")
+    base
 
   private def confirmationCode(record: ContactRecord): Int =
     record.data.confirmationState match

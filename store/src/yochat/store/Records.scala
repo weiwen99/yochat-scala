@@ -6,7 +6,7 @@ import yochat.core.{Ed25519Public, RatchetState, SessionId, X25519Public}
 import yochat.core.s2.{LogicalKey, OrderStamp}
 
 enum MessageState:
-  case Pending, Sent, Received, Failed, Delivered
+  case Pending, Sent, Received, Failed, Delivered, Deleted
 
 object MessageState:
 
@@ -17,6 +17,7 @@ object MessageState:
       case MessageState.Received  => 3
       case MessageState.Failed    => 4
       case MessageState.Delivered => 5
+      case MessageState.Deleted   => 6
 
   def fromCode(value: Int): Either[StorageError, MessageState] =
     value match
@@ -25,7 +26,27 @@ object MessageState:
       case 3 => Right(MessageState.Received)
       case 4 => Right(MessageState.Failed)
       case 5 => Right(MessageState.Delivered)
+      case 6 => Right(MessageState.Deleted)
       case _ => Left(StorageError.InvalidEnvelope)
+
+final case class ContactGroupRecord(
+  id: ByteVector,
+  name: String,
+  version: Long,
+  members: Vector[Ed25519Public],
+  createdAt: Long,
+  updatedAt: Long,
+  deleted: Boolean
+)
+
+final case class MessageQuoteRecord(
+  replyMessageId: Long,
+  quotedConversationId: ByteVector,
+  quotedAuthorPub: ByteVector,
+  quotedDevicePub: ByteVector,
+  quotedSeq: Long,
+  excerpt: String
+)
 
 final case class SessionRecord(
   state: RatchetState,

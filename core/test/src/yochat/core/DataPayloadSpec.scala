@@ -28,6 +28,32 @@ class DataPayloadSpec extends FunSuite:
     assertEquals(decoded(expected), DataPayload(Some(Binding), Body))
   }
 
+  test("v3 quote round-trips, older versions remain readable, and an oversized excerpt is rejected") {
+    val author = TestKeys.ed25519().publicKey
+    val device = TestKeys.ed25519().publicKey
+    val quote  = QuoteRef(author, device, 7L, "earlier text")
+    val encoded = right(DataPayload.encode(DataPayload(None, Body, None, Some(quote))))
+    assertEquals(ByteVector(encoded(0)), ByteVector(3.toByte))
+    assertEquals(decoded(encoded).quote, Some(quote))
+    val legacy = right(DataPayload.encode(DataPayload(None, Body)))
+    assertEquals(decoded(legacy).quote, None)
+    assert(DataPayload.encode(DataPayload(None, Body, None, Some(quote.copy(excerpt = "x" * 600)))).isLeft)
+    assert(
+      DataPayload
+        .encode(DataPayload(None, Body, None, Some(quote.copy(excerpt = "e\u0301"))))
+        .flatMap(DataPayload.decode)
+        .exists(_.quote.exists(_.excerpt == "é"))
+    )
+  }
+
+  test("v2 binding with an order stamp still decodes") {
+    val order = yochat.core.s2.OrderStamp.create(5L, Vector.empty).toOption
+    val encoded = right(DataPayload.encode(DataPayload(Some(Binding), Body, order)))
+    val decodedValue = decoded(encoded)
+    assertEquals(decodedValue.binding, Some(Binding))
+    assertEquals(decodedValue.order.map(_.lamport), Some(5L))
+  }
+
   test("non-binding envelope has fixed canonical bytes") {
     val expected = ByteVector.fromValidHex("0100") ++ ByteVector.fromValidHex("00000002") ++ Body
     assertEquals(right(DataPayload.encode(DataPayload(None, Body))), expected)
@@ -35,7 +61,7 @@ class DataPayloadSpec extends FunSuite:
   }
 
   test("unknown version, flags, trailing bytes, and malformed digits are rejected") {
-    assert(DataPayload.decode(ByteVector.fromValidHex("0300") ++ ByteVector.fromValidHex("00000000")).isLeft)
+    assert(DataPayload.decode(ByteVector.fromValidHex("0400") ++ ByteVector.fromValidHex("00000000")).isLeft)
     assert(DataPayload.decode(ByteVector.fromValidHex("0102") ++ ByteVector.fromValidHex("00000000")).isLeft)
     assert(DataPayload.decode(right(DataPayload.encode(DataPayload(None, Body))) :+ 0.toByte).isLeft)
     assert(

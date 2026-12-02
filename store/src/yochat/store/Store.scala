@@ -1,6 +1,6 @@
 package yochat.store
 
-import java.nio.file.Path
+import java.nio.file.{Files, Path, StandardCopyOption}
 import java.time.Clock
 
 import cats.effect.{IO, Ref, Resource}
@@ -22,6 +22,7 @@ enum RebindOutcome:
 /** The production store boundary. Every public operation returns a stable error code, never a JDBC message. */
 final class Store private[store] (
   private[store] val runtime: StoreRuntime,
+  private[store] val master: MasterKey,
   val isNew: Boolean,
   val identity: IdentityKeys,
   private val blockedPeers: Ref[IO, Set[Ed25519Public]]
@@ -523,6 +524,9 @@ final class Store private[store] (
   def listRecentMessages(conversationId: ByteVector, limit: Int): IO[Either[StorageError, List[MessageRecord]]] =
     MessageRepository.listRecent(runtime, conversationId, limit)
 
+  def messageById(messageId: Long): IO[Either[StorageError, Option[MessageRecord]]] =
+    MessageRepository.findById(runtime, messageId)
+
   def listAllMessages(conversationId: ByteVector): IO[Either[StorageError, List[MessageRecord]]] =
     MessageRepository.listAll(runtime, conversationId, 100_000)
 
@@ -601,13 +605,230 @@ final class Store private[store] (
   private[store] def transact[A](program: ConnectionIO[A]): IO[Either[StorageError, A]] =
     runtime.transact(program)
 
+  /** Verify a passphrase against the open instance without exposing the master. */
+  def verifyPassphrase(passphrase: Array[Char]): IO[Either[StorageError, Boolean]] =
+    KeyFile.unlock(runtime.paths.keyFile, passphrase).map {
+      case Left(error)   => Left(error)
+      case Right(master) =>
+        val keys = StoreKeys.from(master)
+        Right(yochat.core.Crypto.constantTimeEqual(keys.identityKey.bytes, runtime.keys.identityKey.bytes))
+    }
+
+  def recoveryFilePresent: IO[Boolean] =
+    IO.delay(RecoveryFile.isPresent(runtime.paths.recoveryFile))
+
+  def recoveryAck: IO[Either[StorageError, Boolean]] =
+    runtime.run(Sql.meta("recovery-ack")).map(_.map(_.contains(1L)))
+
+  def recoveryRestored: IO[Either[StorageError, Boolean]] =
+    runtime.run(Sql.meta("recovery-restored")).map(_.map(_.contains(1L)))
+
+  def markRecoveryAck: IO[Either[StorageError, Unit]] =
+    runtime.run(Sql.writeMeta("recovery-ack", 1L))
+
+  def recoveryChallenge: IO[Either[StorageError, Option[Store.RecoveryChallenge]]] =
+    runtime
+      .run(
+        for
+          first    <- Sql.meta("recovery-challenge-pos1")
+          second   <- Sql.meta("recovery-challenge-pos2")
+          third    <- Sql.meta("recovery-challenge-pos3")
+          created  <- Sql.meta("recovery-challenge-at")
+          attempts <- Sql.meta("recovery-challenge-attempts")
+        yield for
+          a <- first
+          b <- second
+          c <- third
+          t <- created
+        yield Store.RecoveryChallenge(Vector(a.toInt, b.toInt, c.toInt), t, attempts.getOrElse(0L).toInt)
+      )
+      .map(_.map(_.filter(challenge => challenge.positions.forall(value => value >= 0 && value < RecoveryPhrase.WordCount))))
+
+  def writeRecoveryChallenge(challenge: Store.RecoveryChallenge): IO[Either[StorageError, Unit]] =
+    runtime.run(
+      for
+        _ <- Sql.writeMeta("recovery-challenge-pos1", challenge.positions(0).toLong)
+        _ <- Sql.writeMeta("recovery-challenge-pos2", challenge.positions(1).toLong)
+        _ <- Sql.writeMeta("recovery-challenge-pos3", challenge.positions(2).toLong)
+        _ <- Sql.writeMeta("recovery-challenge-at", challenge.createdAtMs)
+        _ <- Sql.writeMeta("recovery-challenge-attempts", challenge.attempts.toLong)
+      yield ()
+    )
+
+  def clearRecoveryChallenge: IO[Either[StorageError, Unit]] =
+    runtime.run(
+      FC.delay(()).flatMap { _ =>
+        val keys = Vector(
+          "recovery-challenge-pos1",
+          "recovery-challenge-pos2",
+          "recovery-challenge-pos3",
+          "recovery-challenge-at",
+          "recovery-challenge-attempts"
+        )
+        keys.foldLeft(FC.pure(())) { (acc, key) =>
+          acc.flatMap(_ => sql"DELETE FROM meta WHERE key = $key".update.run.map(_ => ()))
+        }
+      }
+    )
+
+  def createRecoveryFile(phrase: Vector[String]): IO[Either[StorageError, Unit]] =
+    identity.userPrivate match
+      case None        => IO.pure(Left(StorageError.InvalidArgument("recovery_primary_only")))
+      case Some(value) =>
+        RecoveryFile.create(
+          runtime.paths.recoveryFile,
+          phrase,
+          master,
+          value,
+          identity.userPublic,
+          runtime.keys.identityKey
+        )
+
+  def revealRecoveryPhrase: IO[Either[StorageError, Vector[String]]] =
+    RecoveryFile.revealPhrase(runtime.paths.recoveryFile, runtime.keys.identityKey)
+
+  def recoveryFileBytes: IO[Either[StorageError, ByteVector]] =
+    RecoveryFile.readBytes(runtime.paths.recoveryFile)
+
+  def deleteMessage(
+    conversationId: ByteVector,
+    messageId: Long,
+    propagate: Boolean,
+    expectedLockGeneration: Long
+  ): IO[Either[StorageError, Option[MessageRepository.DeleteOutcome]]] =
+    MessageRepository.deleteMessage(runtime, conversationId, messageId, propagate, expectedLockGeneration)
+
+  def deleteMessageRange(
+    conversationId: ByteVector,
+    afterMs: Option[Long],
+    beforeMs: Option[Long],
+    propagate: Boolean,
+    expectedLockGeneration: Long
+  ): IO[Either[StorageError, MessageRepository.DeleteOutcome]] =
+    MessageRepository.deleteRange(runtime, conversationId, afterMs, beforeMs, propagate, expectedLockGeneration)
+
+  def previewMessageDeletion(
+    conversationId: ByteVector,
+    afterMs: Option[Long],
+    beforeMs: Option[Long]
+  ): IO[Either[StorageError, MessageRepository.DeletePreview]] =
+    MessageRepository.previewDeletion(runtime, conversationId, afterMs, beforeMs)
+
+  def upsertQuote(
+    replyMessageId: Long,
+    quotedConversationId: ByteVector,
+    quotedAuthorPub: ByteVector,
+    quotedDevicePub: ByteVector,
+    quotedSeq: Long,
+    excerpt: String,
+    createdAt: Long
+  ): IO[Either[StorageError, Unit]] =
+    MessageQuoteRepository.upsert(
+      runtime,
+      replyMessageId,
+      quotedConversationId,
+      quotedAuthorPub,
+      quotedDevicePub,
+      quotedSeq,
+      excerpt,
+      createdAt
+    )
+
+  def loadQuotes(replyMessageIds: Vector[Long]): IO[Either[StorageError, Map[Long, MessageQuoteRecord]]] =
+    MessageQuoteRepository.loadMany(runtime, replyMessageIds)
+
+  def recordCompanionDeletion(
+    conversationId: ByteVector,
+    devicePub: ByteVector,
+    seq: Long,
+    now: Long
+  ): IO[Either[StorageError, Unit]] =
+    CompanionDeletionRepository.record(runtime, conversationId, devicePub, seq, now)
+
+  def pendingCompanionDeletions: IO[Either[StorageError, List[CompanionDeletionRepository.Pending]]] =
+    CompanionDeletionRepository.listPending(runtime)
+
+  def confirmCompanionDeletion(
+    conversationId: ByteVector,
+    devicePub: ByteVector,
+    seq: Long
+  ): IO[Either[StorageError, Boolean]] =
+    Ed25519Public.from(devicePub) match
+      case Left(_)       => IO.pure(Left(StorageError.InvalidArgument("device_pub")))
+      case Right(device) =>
+        CompanionMessageRepository
+          .deleteByKey(runtime, yochat.core.s2.LogicalKey(conversationId, device, seq))
+          .flatMap {
+            case Left(error) => IO.pure(Left(error))
+            case Right(_)    => CompanionDeletionRepository.confirm(runtime, conversationId, devicePub, seq)
+          }
+
+  def dismissCompanionDeletion(
+    conversationId: ByteVector,
+    devicePub: ByteVector,
+    seq: Long
+  ): IO[Either[StorageError, Boolean]] =
+    CompanionDeletionRepository.dismiss(runtime, conversationId, devicePub, seq)
+
+  def confirmAllCompanionDeletions: IO[Either[StorageError, Int]] =
+    CompanionDeletionRepository.confirmAll(runtime)
+
+  def dismissAllCompanionDeletions: IO[Either[StorageError, Int]] =
+    CompanionDeletionRepository.dismissAll(runtime)
+
+  def listContactGroups: IO[Either[StorageError, List[ContactGroupRecord]]] =
+    ContactGroupRepository.list(runtime)
+
+  def createContactGroup(name: String, now: Long, expectedLockGeneration: Long): IO[Either[StorageError, ContactGroupRecord]] =
+    ContactGroupRepository.create(runtime, name, now, expectedLockGeneration)
+
+  def renameContactGroup(
+    id: ByteVector,
+    name: String,
+    now: Long,
+    expectedLockGeneration: Long
+  ): IO[Either[StorageError, ContactGroupRecord]] =
+    ContactGroupRepository.rename(runtime, id, name, now, expectedLockGeneration)
+
+  def deleteContactGroup(id: ByteVector, now: Long, expectedLockGeneration: Long): IO[Either[StorageError, Boolean]] =
+    ContactGroupRepository.delete(runtime, id, now, expectedLockGeneration)
+
+  def addContactGroupMember(
+    id: ByteVector,
+    member: Ed25519Public,
+    now: Long,
+    expectedLockGeneration: Long
+  ): IO[Either[StorageError, Boolean]] =
+    ContactGroupRepository.addMember(runtime, id, member, now, expectedLockGeneration)
+
+  def removeContactGroupMember(
+    id: ByteVector,
+    member: Ed25519Public,
+    now: Long,
+    expectedLockGeneration: Long
+  ): IO[Either[StorageError, Boolean]] =
+    ContactGroupRepository.removeMember(runtime, id, member, now, expectedLockGeneration)
+
+  def mergeContactGroups(
+    groups: Vector[(ByteVector, String, Long, Vector[Ed25519Public])],
+    now: Long
+  ): IO[Either[StorageError, Unit]] =
+    ContactGroupRepository.merge(runtime, groups, now)
+
 object Store:
   private[store] val PeerDeviceListVersionKey: String = "peer-device-list-version"
   private[store] val S2bSeenKey: String               = "s2b-peer-seen"
 
   import ArtifactState.*
 
-  final private case class Prepared(paths: StorePaths, keys: StoreKeys, identity: IdentityKeys, isNew: Boolean, clock: Clock)
+  final private case class Prepared(
+    paths: StorePaths,
+    keys: StoreKeys,
+    master: MasterKey,
+    identity: IdentityKeys,
+    isNew: Boolean,
+    clock: Clock
+  )
 
   /** Open an instance. A partial-instance or unlock failure is returned without opening the database. */
   def open(config: StoreConfig): Resource[IO, Either[StorageError, Store]] =
@@ -650,16 +871,25 @@ object Store:
                             case Right(key) => createInstance(config, key)
             yield prepared
           case KeySource.Existing(_)         => IO.pure(Left(StorageError.InstancePartiallyPresent))
+          case KeySource.RecoveryPhrase(_)   => IO.pure(Left(StorageError.UnlockFailed))
       case CompleteFiles       =>
         config.keySource match
-          case KeySource.KeyFile(passphrase) => unlockInstance(config, passphrase)
-          case KeySource.Existing(provider)  => loadExisting(config, provider)
-          case KeySource.New(_)              => IO.pure(Left(StorageError.InstancePartiallyPresent))
+          case KeySource.KeyFile(passphrase)    => unlockInstance(config, passphrase)
+          case KeySource.RecoveryPhrase(phrase) => unlockInstanceWithPhrase(config, phrase)
+          case KeySource.Existing(provider)     => loadExisting(config, provider)
+          case KeySource.New(_)                 => IO.pure(Left(StorageError.InstancePartiallyPresent))
       case DatabaseAndIdentity =>
         config.keySource match
-          case KeySource.Existing(provider) => loadExisting(config, provider)
-          case KeySource.KeyFile(_)         => IO.pure(Left(StorageError.InstancePartiallyPresent))
-          case KeySource.New(_)             => IO.pure(Left(StorageError.InstancePartiallyPresent))
+          case KeySource.Existing(provider)     => loadExisting(config, provider)
+          case KeySource.RecoveryPhrase(phrase) => unlockInstanceWithPhrase(config, phrase)
+          case KeySource.KeyFile(_)             => IO.pure(Left(StorageError.InstancePartiallyPresent))
+          case KeySource.New(_)                 => IO.pure(Left(StorageError.InstancePartiallyPresent))
+      case IdentityAndKey      =>
+        config.keySource match
+          case KeySource.KeyFile(passphrase)    => unlockInstance(config, passphrase)
+          case KeySource.Existing(provider)     => loadExisting(config, provider)
+          case KeySource.RecoveryPhrase(phrase) => unlockInstanceWithPhrase(config, phrase)
+          case KeySource.New(_)                 => IO.pure(Left(StorageError.InstancePartiallyPresent))
       case PartialArtifacts    => IO.pure(Left(StorageError.InstancePartiallyPresent))
     }
 
@@ -684,16 +914,25 @@ object Store:
                             case Right(key) => createCompanionInstance(config, key, userPublic)
             yield prepared
           case KeySource.Existing(_)         => IO.pure(Left(StorageError.InstancePartiallyPresent))
+          case KeySource.RecoveryPhrase(_)   => IO.pure(Left(StorageError.UnlockFailed))
       case CompleteFiles       =>
         config.keySource match
           case KeySource.KeyFile(passphrase) => unlockCompanion(config, passphrase, userPublic)
           case KeySource.Existing(provider)  => loadCompanion(config, provider, userPublic)
+          case KeySource.RecoveryPhrase(_)   => IO.pure(Left(StorageError.UnlockFailed))
           case KeySource.New(_)              => IO.pure(Left(StorageError.InstancePartiallyPresent))
       case DatabaseAndIdentity =>
         config.keySource match
           case KeySource.Existing(provider) => loadCompanion(config, provider, userPublic)
           case KeySource.KeyFile(_)         => IO.pure(Left(StorageError.InstancePartiallyPresent))
+          case KeySource.RecoveryPhrase(_)  => IO.pure(Left(StorageError.UnlockFailed))
           case KeySource.New(_)             => IO.pure(Left(StorageError.InstancePartiallyPresent))
+      case IdentityAndKey      =>
+        config.keySource match
+          case KeySource.KeyFile(passphrase) => unlockCompanion(config, passphrase, userPublic)
+          case KeySource.Existing(provider)  => loadCompanion(config, provider, userPublic)
+          case KeySource.RecoveryPhrase(_)   => IO.pure(Left(StorageError.UnlockFailed))
+          case KeySource.New(_)              => IO.pure(Left(StorageError.InstancePartiallyPresent))
       case PartialArtifacts    => IO.pure(Left(StorageError.InstancePartiallyPresent))
     }
 
@@ -706,7 +945,7 @@ object Store:
     for
       identity <- IdentityFile.generateCompanion(userPublic)
       created  <- IdentityFile.create(config.paths.identityFile, identity, keys.identityKey)
-    yield created.map(_ => Prepared(config.paths, keys, identity, isNew = true, config.clock))
+    yield created.map(_ => Prepared(config.paths, keys, master, identity, isNew = true, config.clock))
 
   private def unlockCompanion(
     config: StoreConfig,
@@ -738,7 +977,7 @@ object Store:
       .load(config.paths.identityFile, keys.identityKey)
       .map(_.flatMap { identity =>
         if identity.role == IdentityRole.Companion && identity.userPublic == userPublic && !identity.hasUserPrivate then
-          Right(Prepared(config.paths, keys, identity, isNew = false, config.clock))
+          Right(Prepared(config.paths, keys, master, identity, isNew = false, config.clock))
         else Left(StorageError.InvalidEnvelope)
       })
 
@@ -747,7 +986,7 @@ object Store:
     for
       identity <- IdentityFile.generate
       created  <- IdentityFile.create(config.paths.identityFile, identity, keys.identityKey)
-    yield created.map(_ => Prepared(config.paths, keys, identity, isNew = true, config.clock))
+    yield created.map(_ => Prepared(config.paths, keys, master, identity, isNew = true, config.clock))
 
   private def unlockInstance(config: StoreConfig, passphrase: Array[Char]): IO[Either[StorageError, Prepared]] =
     KeyFile.unlock(config.paths.keyFile, passphrase).flatMap {
@@ -756,7 +995,20 @@ object Store:
         val keys = StoreKeys.from(master)
         IdentityFile
           .load(config.paths.identityFile, keys.identityKey)
-          .map(_.map(identity => Prepared(config.paths, keys, identity, isNew = false, config.clock)))
+          .map(_.map(identity => Prepared(config.paths, keys, master, identity, isNew = false, config.clock)))
+    }
+
+  private def unlockInstanceWithPhrase(config: StoreConfig, phrase: Array[Char]): IO[Either[StorageError, Prepared]] =
+    val words = RecoveryPhrase.normalize(new String(phrase)).split(" ").toVector.filter(_.nonEmpty)
+    RecoveryFile.unlockWithPhrase(config.paths.recoveryFile, words).flatMap {
+      case Left(error)   => IO.pure(Left(error))
+      case Right(master) =>
+        val keys = StoreKeys.from(master)
+        IdentityFile.load(config.paths.identityFile, keys.identityKey).map {
+          case Right(identity) if identity.hasUserPrivate =>
+            Right(Prepared(config.paths, keys, master, identity, isNew = false, config.clock))
+          case _                                          => Left(StorageError.UnlockFailed)
+        }
     }
 
   private def loadExisting(config: StoreConfig, provider: MasterKeyProvider): IO[Either[StorageError, Prepared]] =
@@ -766,7 +1018,7 @@ object Store:
         val keys = StoreKeys.from(master)
         IdentityFile
           .load(config.paths.identityFile, keys.identityKey)
-          .map(_.map(identity => Prepared(config.paths, keys, identity, isNew = false, config.clock)))
+          .map(_.map(identity => Prepared(config.paths, keys, master, identity, isNew = false, config.clock)))
     }
 
   private def create(prepared: Prepared, transactor: org.typelevel.doobie.util.transactor.Transactor[IO]): IO[Either[StorageError, Store]] =
@@ -780,8 +1032,89 @@ object Store:
         cache       <- blocked match
                          case Right(values) => Ref.of[IO, Set[Ed25519Public]](values).map(Right(_))
                          case Left(error)   => IO.pure(Left(error))
-      yield cache.map(values => new Store(runtime, prepared.isNew, prepared.identity, values))
+      yield cache.map(values => new Store(runtime, prepared.master, prepared.isNew, prepared.identity, values))
     }
+
+  final case class RecoveryChallenge(positions: Vector[Int], createdAtMs: Long, attempts: Int)
+
+  /** Create a fresh instance from a recovery file and phrase. Admission is the absence of database, identity and keystore; the recovery file is
+    * an input, not an instance artifact for this check. The new instance gets a new master and a new device key; only the user key is carried
+    * over.
+    */
+  def restore(
+    config: StoreConfig,
+    phrase: Vector[String],
+    newPassphrase: Array[Char],
+    blob: Option[ByteVector]
+  ): Resource[IO, Either[StorageError, Store]] =
+    Resource.eval(prepareRestore(config.paths, phrase, newPassphrase, blob)).flatMap {
+      case Left(error)  => Resource.pure(Left(error))
+      case Right(true)  => open(config.copy(keySource = KeySource.KeyFile(newPassphrase)))
+      case Right(false) => Resource.pure(Left(StorageError.InstancePartiallyPresent))
+    }
+
+  private def prepareRestore(
+    paths: StorePaths,
+    phrase: Vector[String],
+    newPassphrase: Array[Char],
+    blob: Option[ByteVector]
+  ): IO[Either[StorageError, Boolean]] =
+    IO.blocking {
+      val occupied = Files.exists(paths.database) || IdentityFile.isPresent(paths.identityFile) || KeyFile.isPresent(paths.keyFile)
+      if occupied then Left(StorageError.InstancePartiallyPresent) else Right(())
+    }.flatMap {
+      case Left(error) => IO.pure(Left(error))
+      case Right(_)    =>
+        val writeBlob = blob match
+          case None        => IO.pure(Right(()))
+          case Some(value) => RecoveryFile.writeBytes(paths.recoveryFile, value)
+        writeBlob.flatMap {
+          case Left(error) => IO.pure(Left(error))
+          case Right(_)    =>
+            RecoveryFile.restoreKeys(paths.recoveryFile, phrase).flatMap {
+              case Left(error)                   => IO.pure(Left(error))
+              case Right((userPrivate, userPub)) =>
+                (for
+                  _               <- SecureFiles.ensureDirectory(paths.directory)
+                  master          <- MasterKey.random
+                  identity        <- IdentityFile.generateWithUser(userPrivate, userPub)
+                  keys             = StoreKeys.from(master)
+                  createdIdentity <- IdentityFile.create(paths.identityFile, identity, keys.identityKey)
+                  createdKey      <- createdIdentity match
+                                       case Left(error) => IO.pure(Left(error))
+                                       case Right(_)    => KeyFile.createWith(paths.keyFile, newPassphrase, master)
+                  createdRecovery <- createdKey match
+                                       case Left(error) => IO.pure(Left(error))
+                                       case Right(_)    =>
+                                         RecoveryFile.create(paths.recoveryFile, phrase, master, userPrivate, userPub, keys.identityKey)
+                yield createdRecovery.map(_ => true)).flatMap {
+                  case Right(value) => IO.pure(Right(value))
+                  case Left(error)  =>
+                    IO.blocking {
+                      Files.deleteIfExists(paths.identityFile)
+                      Files.deleteIfExists(paths.keyFile)
+                      ()
+                    }.as(Left(error))
+                }
+            }
+        }
+    }
+
+  /** Move the four instance artifacts aside. Nothing is erased; the caller must tell the user that old copies remain readable with the old
+    * passphrase and that the keychain entry is cleared by the shell.
+    */
+  def resetInstance(directory: Path, nowMs: Long): IO[Either[StorageError, Path]] =
+    IO.blocking {
+      val paths   = StorePaths.under(directory)
+      val files   = Vector(paths.database, paths.identityFile, paths.keyFile, paths.recoveryFile)
+      val present = files.filter(Files.exists(_))
+      if present.isEmpty then Left(StorageError.NotFound("instance"))
+      else
+        val target = directory.resolve(s"reset-$nowMs")
+        Files.createDirectories(target)
+        present.foreach(file => Files.move(file, target.resolve(file.getFileName), StandardCopyOption.REPLACE_EXISTING))
+        Right(target)
+    }.handleError(_ => Left(StorageError.StorageFailure))
 
   private def hikari(database: Path): HikariConfig =
     val sqlite     = new SQLiteConfig()
@@ -802,7 +1135,7 @@ object Store:
     hikari
 
   private enum ArtifactState:
-    case AllAbsent, CompleteFiles, DatabaseAndIdentity, PartialArtifacts
+    case AllAbsent, CompleteFiles, DatabaseAndIdentity, IdentityAndKey, PartialArtifacts
 
   private def artifactState(paths: StorePaths): ArtifactState =
     val database = SecureFiles.exists(paths.database)
@@ -812,4 +1145,5 @@ object Store:
       case (false, false, false) => ArtifactState.AllAbsent
       case (true, true, true)    => ArtifactState.CompleteFiles
       case (true, true, false)   => ArtifactState.DatabaseAndIdentity
+      case (false, true, true)   => ArtifactState.IdentityAndKey
       case _                     => ArtifactState.PartialArtifacts

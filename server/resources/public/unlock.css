@@ -253,3 +253,113 @@
   text-align: center;
 }
 
+
+.phrase-input {
+  min-height: 64px;
+  resize: vertical;
+  font-family: "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.link-button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  cursor: pointer;
+}
+
+.link-button:disabled {
+  color: var(--muted);
+  cursor: default;
+}
+
+.recovery-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 18px 25px 24px;
+}
+
+.recovery-warning {
+  margin: 0;
+  padding: 10px 12px;
+  border-left: 2px solid var(--accent);
+  background: var(--sheet, rgba(0, 0, 0, 0.03));
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.7;
+}
+
+.recovery-words {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.recovery-word {
+  display: flex;
+  gap: 6px;
+  padding: 5px 8px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  font-family: "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  font-size: 11px;
+}
+
+.recovery-index {
+  color: var(--muted);
+  min-width: 18px;
+  text-align: right;
+}
+
+.recovery-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.recovery-tools {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+
+.form-hint {
+  margin: 0;
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.deletion-banner {
+  padding: 10px 16px;
+}
+
+.deletion-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line-strong, var(--line));
+  background: var(--sheet, transparent);
+  font-size: 11px;
+}
+
+.deletion-title {
+  font-weight: 600;
+}
+
+.deletion-detail {
+  color: var(--muted);
+}
+
+.deletion-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}

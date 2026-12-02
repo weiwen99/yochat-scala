@@ -4,10 +4,12 @@ import scala.concurrent.ExecutionContext.Implicits.global
 import scala.util.{Failure, Success}
 
 import com.raquo.laminar.api.L.*
+import org.scalajs.dom
 
 object ContactsPanel:
 
   def apply(api: ApiClient, ui: UiState): HtmlElement =
+    val groupFilter = Var(Option.empty[String])
     div(
       cls := "contacts-panel",
       div(
@@ -21,6 +23,39 @@ object ContactsPanel:
           else Some(button(cls := "primary-button", onClick --> (_ => ui.addFriend.set(true)), Icons("plus"), "添加联系人"))
         )
       ),
+      child.maybe <-- api.state.signal.map { state =>
+        if state.readOnly then None
+        else
+          Some(
+            div(
+              cls := "group-bar",
+              button(cls := "chip", onClick --> (_ => groupFilter.set(None)), "全部"),
+              state.groups.map { group =>
+                span(
+                  cls := "chip",
+                  onClick --> (_ => groupFilter.set(Some(group.id))),
+                  span(group.name),
+                  button(
+                    cls   := "chip-remove",
+                    tpe   := "button",
+                    title := "删除分组",
+                    onClick --> { event =>
+                      event.stopPropagation()
+                      if dom.window.confirm(s"删除分组「${group.name}」？") then api.deleteGroup(group.id)
+                    },
+                    "×"
+                  )
+                )
+              },
+              button(
+                cls      := "link-button",
+                tpe      := "button",
+                onClick --> (_ => Option(org.scalajs.dom.window.prompt("新分组名称")).map(_.trim).filter(_.nonEmpty).foreach(api.createGroup)),
+                "新建分组"
+              )
+            )
+          )
+      },
       input(
         cls         := "text-input small contact-filter",
         aria.label  := "筛选联系人",
@@ -29,11 +64,16 @@ object ContactsPanel:
         value <-- ui.contactFilter,
         onInput.mapToValue --> ui.contactFilter
       ),
-      child <-- api.state.signal.combineWith(ui.contactFilter.signal).map { case (state, filter) =>
-        val visible = state.contacts.filter(contact => matches(contact, filter))
-        if state.contacts.isEmpty then empty(ui, state.readOnly)
-        else if visible.isEmpty then div(cls := "contacts-empty", p("没有匹配的联系人。"))
-        else contactList(api, ui, state, visible)
+      child <-- api.state.signal.combineWith(ui.contactFilter.signal).combineWith(groupFilter.signal).map {
+        (combined: (AppState, String, Option[String])) =>
+          val state   = combined._1
+          val filter  = combined._2
+          val group   = combined._3
+          val inGroup = group.flatMap(id => state.groups.find(_.id == id).map(_.members.toSet))
+          val visible = state.contacts.filter(contact => matches(contact, filter) && inGroup.forall(_.contains(contact.userPub)))
+          if state.contacts.isEmpty then empty(ui, state.readOnly)
+          else if visible.isEmpty then div(cls := "contacts-empty", p("没有匹配的联系人。"))
+          else contactList(api, ui, state, visible)
       },
       blockedSection(api, ui),
       child <-- api.state.signal.map(state => invitationSection(ui, state)),

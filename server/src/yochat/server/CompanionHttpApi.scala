@@ -38,6 +38,21 @@ final class CompanionHttpApi private ():
               completeResult(service.stateJson)
             }
           } ~
+          path("deletions" / "pending") {
+            get {
+              completeResult(service.pendingDeletionsJson)
+            }
+          } ~
+          path("deletions" / "confirm") {
+            post {
+              entity(as[String])(body => withDeletion(body, confirm = true, service))
+            }
+          } ~
+          path("deletions" / "dismiss") {
+            post {
+              entity(as[String])(body => withDeletion(body, confirm = false, service))
+            }
+          } ~
           path("conversations" / Segment / "messages") { conversationRaw =>
             get {
               parameter("limit".as[Int].?) { requested =>
@@ -56,6 +71,24 @@ final class CompanionHttpApi private ():
         } ~
         getFromResourceDirectory("public")
     }
+
+  private def withDeletion(body: String, confirm: Boolean, service: CompanionService)(using IORuntime): Route =
+    try
+      val json = ujson.read(body)
+      val all  = json.obj.get("all").collect { case ujson.Bool(value) => value }.getOrElse(false)
+      if all then completeResult(service.settleDeletion(ByteVector.empty, ByteVector.empty, 0L, confirm, all = true))
+      else
+        val conversation: Option[ByteVector] =
+          json.obj.get("conversationId").collect { case ujson.Str(value) => value }.flatMap(value => ByteVector.fromHex(value))
+        val device: Option[ByteVector]       =
+          json.obj.get("devicePub").collect { case ujson.Str(value) => value }.flatMap(value => ByteVector.fromHex(value))
+        val seq: Option[Long]                = json.obj.get("seq").collect { case ujson.Num(value) => value.toLong }
+        (conversation, device, seq) match
+          case (Some(conv), Some(dev), Some(value)) if conv.size == 32L && dev.size == 32L =>
+            completeResult(service.settleDeletion(conv, dev, value, confirm, all = false))
+          case _                                                                           =>
+            completeError(StatusCodes.BadRequest, "deletion-key")
+    catch case _: Exception => completeError(StatusCodes.BadRequest, "json")
 
   private def eventFlow(using materializer: Materializer): Flow[Message, Message, Any] =
     val (queue, source) = Source.queue[String](8, OverflowStrategy.dropHead).preMaterialize()

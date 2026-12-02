@@ -84,7 +84,8 @@ final case class OutgoingMessage(
   generation: Long,
   state: OutgoingState,
   attempts: Int,
-  order: Option[OrderStamp] = None
+  order: Option[OrderStamp] = None,
+  quote: Option[yochat.core.QuoteRef] = None
 ):
 
   override def toString: String = s"OutgoingMessage(id=$id, seq=$seq, state=$state, attempts=$attempts)"
@@ -155,7 +156,8 @@ final case class BufferedMessage(
   seq: Long,
   body: ByteVector,
   wire: WireFrame,
-  order: Option[OrderStamp] = None
+  order: Option[OrderStamp] = None,
+  quote: Option[yochat.core.QuoteRef] = None
 ):
 
   override def toString: String = s"BufferedMessage(id=$id, seq=$seq)"
@@ -166,7 +168,8 @@ final case class AppliedMessage(
   devicePub: Ed25519Public,
   seq: Long,
   body: ByteVector,
-  order: Option[OrderStamp] = None
+  order: Option[OrderStamp] = None,
+  quote: Option[yochat.core.QuoteRef] = None
 ):
 
   override def toString: String = s"AppliedMessage(id=$id, seq=$seq)"
@@ -244,7 +247,7 @@ final case class Conversation(
 extension (message: BufferedMessage)
 
   private def toApplied: AppliedMessage =
-    AppliedMessage(message.id, message.authorPub, message.devicePub, message.seq, message.body, message.order)
+    AppliedMessage(message.id, message.authorPub, message.devicePub, message.seq, message.body, message.order, message.quote)
 
 object AppLimits:
 

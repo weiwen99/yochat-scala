@@ -269,6 +269,18 @@ private[store] object MessageRepository:
           }.map(_.reverse))
       }
 
+  def findById(runtime: StoreRuntime, messageId: Long): IO[Either[StorageError, Option[MessageRecord]]] =
+    runtime.run {
+      sql"""SELECT id, conversation_id, session_id, author_pub, device_pub, seq, body, wire, state, created_at, attempts
+           |FROM messages WHERE id = $messageId""".stripMargin
+        .query[(Long, Array[Byte], Array[Byte], Array[Byte], Array[Byte], Long, Array[Byte], Array[Byte], Int, Long, Int)]
+        .option
+        .flatMap {
+          case None        => FC.pure(None)
+          case Some(tuple) => decode(runtime, toRow(tuple)).map(Some(_))
+        }
+    }
+
   /** Substring search over decrypted bodies, newest first. The scan is bounded by `SearchLimits.Scan` rows and pages with a rowid keyset, so
     * the cost is independent of the total history size; nothing is indexed in clear and no additional plaintext is written.
     */
@@ -529,6 +541,143 @@ private[store] object MessageRepository:
 
   def pendingCount(runtime: StoreRuntime, sessionId: SessionId): IO[Either[StorageError, Long]] =
     runtime.run(SessionRepository.pendingCountProgram(sessionId))
+
+  final case class DeletePreview(count: Int, firstAt: Option[Long], lastAt: Option[Long])
+  final case class DeleteOutcome(deleted: Int, undelivered: Vector[Long])
+
+  def deleteMessage(
+    runtime: StoreRuntime,
+    conversationId: ByteVector,
+    messageId: Long,
+    propagate: Boolean,
+    expectedLockGeneration: Long
+  ): IO[Either[StorageError, Option[DeleteOutcome]]] =
+    runtime.run {
+      for
+        _      <- Sql.checkLock(expectedLockGeneration)
+        rows   <- deleteCandidates(
+                    sql"""SELECT id, conversation_id, session_id, author_pub, device_pub, seq, wire, state, created_at
+                       |FROM messages WHERE id = $messageId AND conversation_id = ${conversationId.toArray}""".stripMargin
+                  )
+        result <- applyDeletion(runtime, rows, propagate)
+      yield result
+    }
+
+  def deleteRange(
+    runtime: StoreRuntime,
+    conversationId: ByteVector,
+    afterMs: Option[Long],
+    beforeMs: Option[Long],
+    propagate: Boolean,
+    expectedLockGeneration: Long
+  ): IO[Either[StorageError, DeleteOutcome]] =
+    if afterMs.exists(value => beforeMs.exists(max => value > max)) then IO.pure(Left(StorageError.InvalidArgument("delete_range")))
+    else
+      runtime.run {
+        for
+          _         <- Sql.checkLock(expectedLockGeneration)
+          afterFrag  = afterMs.map(value => fr"AND created_at >= $value").getOrElse(Fragment.empty)
+          beforeFrag = beforeMs.map(value => fr"AND created_at <= $value").getOrElse(Fragment.empty)
+          rows      <- deleteCandidates(
+                         sql"""SELECT id, conversation_id, session_id, author_pub, device_pub, seq, wire, state, created_at
+                         |FROM messages WHERE conversation_id = ${conversationId.toArray} $afterFrag $beforeFrag
+                         |""".stripMargin
+                       )
+          result    <- applyDeletion(runtime, rows, propagate).map(_.getOrElse(DeleteOutcome(0, Vector.empty)))
+        yield result
+      }
+
+  def previewDeletion(
+    runtime: StoreRuntime,
+    conversationId: ByteVector,
+    afterMs: Option[Long],
+    beforeMs: Option[Long]
+  ): IO[Either[StorageError, DeletePreview]] =
+    runtime.run {
+      val afterFrag  = afterMs.map(value => fr"AND created_at >= $value").getOrElse(Fragment.empty)
+      val beforeFrag = beforeMs.map(value => fr"AND created_at <= $value").getOrElse(Fragment.empty)
+      sql"""SELECT count(*), min(created_at), max(created_at) FROM messages
+           |WHERE conversation_id = ${conversationId.toArray} AND state <> ${MessageState.code(MessageState.Deleted)} $afterFrag $beforeFrag
+           |""".stripMargin.query[(Long, Option[Long], Option[Long])].unique.map { row =>
+        DeletePreview(row._1.toInt, row._2, row._3)
+      }
+    }
+
+  final private case class DeleteRow(
+    id: Long,
+    conversationId: ByteVector,
+    sessionId: SessionId,
+    author: Ed25519Public,
+    device: Ed25519Public,
+    seq: Long,
+    wire: ByteVector,
+    state: MessageState
+  )
+
+  private def deleteCandidates(fragment: Fragment): ConnectionIO[Vector[DeleteRow]] =
+    fragment
+      .query[(Long, Array[Byte], Array[Byte], Array[Byte], Array[Byte], Long, Array[Byte], Int, Long)]
+      .to[List]
+      .flatMap(rows =>
+        rows.foldLeft(FC.pure[Vector[DeleteRow]](Vector.empty)) { (acc, row) =>
+          acc.flatMap { current =>
+            for
+              session <- decodeSession(ByteVector.view(row._3))
+              author  <- decodeAuthor(ByteVector.view(row._4))
+              device  <- decodeDevice(ByteVector.view(row._5))
+              state   <- decodeState(row._8)
+            yield current :+ DeleteRow(row._1, ByteVector.view(row._2), session, author, device, row._6, ByteVector.view(row._7), state)
+          }
+        }
+      )
+
+  private def applyDeletion(
+    runtime: StoreRuntime,
+    rows: Vector[DeleteRow],
+    propagate: Boolean
+  ): ConnectionIO[Option[DeleteOutcome]] =
+    val targets = rows.filterNot(_.state == MessageState.Deleted)
+    if targets.isEmpty then FC.pure(None)
+    else
+      for
+        syncSeq <- if propagate then Sql.messageSyncSeq else FC.pure(0L)
+        results <- targets.foldLeft(FC.pure(DeleteOutcome(0, Vector.empty))) { (acc, row) =>
+                     acc.flatMap { total =>
+                       for
+                         nonce      <- FC.delay(StoreCrypto.randomNonceUnsafe())
+                         sealedBody <- fromEither(
+                                         StoreCrypto.seal(
+                                           runtime.keys.messageKey(row.sessionId),
+                                           nonce,
+                                           StoreCrypto.messageAad(
+                                             row.conversationId,
+                                             row.sessionId.bytes,
+                                             row.author.bytes,
+                                             row.device.bytes,
+                                             row.seq,
+                                             StoreCrypto.wireHash(row.wire)
+                                           ),
+                                           ByteVector.empty
+                                         )
+                                       )
+                         changed    <-
+                           if propagate then
+                             sql"""UPDATE messages SET body = $sealedBody, state = ${MessageState.code(
+                                   MessageState.Deleted
+                                 )}, sync_seq = $syncSeq
+                                  |WHERE id = ${row.id} AND state <> ${MessageState.code(MessageState.Deleted)}""".stripMargin.update.run
+                           else sql"""UPDATE messages SET body = $sealedBody, state = ${MessageState.code(MessageState.Deleted)}
+                                  |WHERE id = ${row.id} AND state <> ${MessageState.code(MessageState.Deleted)}""".stripMargin.update.run
+                         _          <- Sql.changed(changed)
+                         _          <- MessageQuoteRepository.clearTargetProgram(runtime, row.conversationId, row.device.bytes, row.seq)
+                       yield
+                         val undelivered =
+                           if row.state == MessageState.Pending || row.state == MessageState.Sent then total.undelivered :+ row.id
+                           else total.undelivered
+                         DeleteOutcome(total.deleted + changed, undelivered)
+                     }
+                   }
+      yield Some(results)
 
   private def decode(runtime: StoreRuntime, value: Row): ConnectionIO[MessageRecord] =
     for

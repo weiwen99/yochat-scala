@@ -12,6 +12,7 @@ object Shell:
     div(
       cls <-- ui.mobileList.signal.map(value => if value then "shell list-open" else "shell chat-open"),
       div(cls := "drag-strip"),
+      child.maybe <-- api.state.signal.map(state => if state.readOnly then Some(DeletionBanner(api)) else None),
       navTag(
         cls   := "rail",
         div(cls := "rail-brand", span(cls := "rail-mark", "有")),

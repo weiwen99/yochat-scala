@@ -34,7 +34,24 @@ object AppStateRestore:
                       fromSnapshot(store, generation, values) match
                         case Left(error)  => IO.pure(Left(error))
                         case Right(state) =>
-                          ordersFrom(store, values).map(_.map(orders => state.copy(order = orders)))
+                          ordersFrom(store, values).flatMap {
+                            case Left(error)   => IO.pure(Left(error))
+                            case Right(orders) =>
+                              store.loadQuotes(state.outgoing.keys.toVector).map {
+                                case Left(error)     => Left(error): Either[StorageError, AppState]
+                                case Right(quoteMap) =>
+                                  val withQuotes = state.outgoing.map { case (id, message) =>
+                                    val quote = quoteMap.get(id).flatMap { record =>
+                                      for
+                                        author <- yochat.core.Ed25519Public.from(record.quotedAuthorPub).toOption
+                                        device <- yochat.core.Ed25519Public.from(record.quotedDevicePub).toOption
+                                      yield yochat.core.QuoteRef(author, device, record.quotedSeq, record.excerpt)
+                                    }
+                                    id -> message.copy(quote = quote)
+                                  }
+                                  Right(state.copy(order = orders, outgoing = withQuotes)): Either[StorageError, AppState]
+                              }
+                          }
     yield result
 
   private def fromSnapshot(store: Store, generation: Long, snapshot: StoreSnapshot): Either[StorageError, AppState] =
@@ -214,8 +231,8 @@ object AppStateRestore:
     generation: Long
   ): Either[StorageError, Option[OutgoingMessage]] =
     record.state match
-      case MessageState.Received | MessageState.Delivered => Right(None)
-      case state                                          =>
+      case MessageState.Received | MessageState.Delivered | MessageState.Deleted => Right(None)
+      case state                                                                 =>
         sessions.get(record.sessionId) match
           case None if state == MessageState.Failed     => Right(None)
           case None                                     => Left(StorageError.NotFound("outgoing-session"))

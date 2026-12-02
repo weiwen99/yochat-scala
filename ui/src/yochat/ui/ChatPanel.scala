@@ -1,9 +1,11 @@
 package yochat.ui
 
 import scala.concurrent.ExecutionContext.Implicits.global
+import scala.scalajs.js
 import scala.util.{Failure, Success}
 
 import com.raquo.laminar.api.L.*
+import org.scalajs.dom
 
 object ChatPanel:
 
@@ -19,6 +21,7 @@ object ChatPanel:
   private def conversation(api: ApiClient, ui: UiState, conversationId: String): HtmlElement =
     val draft         = Var("")
     val draftRevision = Var(0L)
+    val quote         = Var(Option.empty[(Long, String)])
     val contact       = api.selectedContact.signal
     val state         = api.state.signal
 
@@ -26,8 +29,10 @@ object ChatPanel:
       val text     = draft.now().trim
       val revision = draftRevision.now()
       if text.nonEmpty && api.canSend.now() then
-        api.sendMessage(conversationId, text).onComplete {
-          case Success(_)    => if draftRevision.now() == revision then draft.set("")
+        api.sendMessage(conversationId, text, quote.now().map(_._1)).onComplete {
+          case Success(_)    =>
+            if draftRevision.now() == revision then draft.set("")
+            quote.set(None)
           case Failure(fail) => ui.failure(api.describeError(fail))
         }
 
@@ -69,15 +74,60 @@ object ChatPanel:
           )
         ),
         child <-- state.map(value => routeBar(value.relay.online)),
+        child <-- state.map(value => deleteBar(api, conversationId, value.readOnly)),
         child.maybe <-- state.map(value => if value.readOnly then Some(readOnlyBar()) else None),
-        child <-- api.messages.signal.map(messages => messageArea(messages, api.selectedContact.now())),
+        child <-- api.messages.signal.map(messages => messageArea(api, conversationId, messages, api.selectedContact.now(), quote)),
         child.maybe <-- state.map { value =>
           value.conversations.find(_.id == conversationId).filter(_.waiting).map(_ => waitingLine())
         },
-        composer(api, draft, draftRevision, state, send)
+        composer(api, draft, draftRevision, state, quote, send)
       ),
       ChatLedger(api, ui, conversationId)
     )
+
+  private def deleteBar(api: ApiClient, conversationId: String, readOnly: Boolean): HtmlElement =
+    if readOnly then span()
+    else
+      div(
+        cls := "delete-bar",
+        button(
+          cls := "link-button",
+          tpe := "button",
+          onClick --> (_ =>
+            api.previewDeletion(conversationId, None, None).onComplete {
+              case scala.util.Success((count, first, last)) =>
+                val range =
+                  first.zip(last).map { case (start, end) => s"（${TimeFormat.clock(start)} – ${TimeFormat.clock(end)}）" }.getOrElse("")
+                if count > 0 && dom.window.confirm(s"删除本会话全部 $count 条消息$range？本机正文会被覆盖；已发出的密文与对方副本不受影响。") then
+                  api.deleteRange(conversationId, None, None, propagate = true)
+              case _                                        => ()
+            }
+          ),
+          "删除本会话全部消息"
+        ),
+        button(
+          cls := "link-button",
+          tpe := "button",
+          onClick --> (_ =>
+            val afterText                                  = Option(dom.window.prompt("起点日期（YYYY-MM-DD，留空表示不限）")).map(_.trim).filter(_.nonEmpty)
+            val beforeText                                 = Option(dom.window.prompt("终点日期（YYYY-MM-DD，留空表示不限）")).map(_.trim).filter(_.nonEmpty)
+            def parse(value: Option[String]): Option[Long] =
+              value.flatMap { text =>
+                val parsed = js.Date.parse(text)
+                if parsed.isNaN then None else Some(parsed.toLong)
+              }
+            val after                                      = parse(afterText)
+            val before                                     = parse(beforeText)
+            api.previewDeletion(conversationId, after, before).onComplete {
+              case scala.util.Success((count, _, _)) =>
+                if count > 0 && dom.window.confirm(s"删除这个范围内的 $count 条消息？") then
+                  api.deleteRange(conversationId, after, before, propagate = true)
+              case _                                 => ()
+            }
+          ),
+          "按时间范围删除…"
+        )
+      )
 
   private def routeBar(online: Boolean): HtmlElement =
     div(
@@ -97,7 +147,13 @@ object ChatPanel:
       span("这台设备只接收主设备同步的消息，不能发送或加好友。")
     )
 
-  private def messageArea(messages: Vector[ChatMessage], contact: Option[Contact]): HtmlElement =
+  private def messageArea(
+    api: ApiClient,
+    conversationId: String,
+    messages: Vector[ChatMessage],
+    contact: Option[Contact],
+    quote: Var[Option[(Long, String)]]
+  ): HtmlElement =
     val name = contact.map(_.displayName).getOrElse("对方")
     if messages.isEmpty then
       div(
@@ -117,11 +173,18 @@ object ChatPanel:
           context.thisNode.ref.scrollTop = context.thisNode.ref.scrollHeight
         },
         div(cls := "date-rule", span(TimeFormat.day(messages.head.createdAt))),
-        messages.map(message => messageNode(message, name))
+        messages.map(message => messageNode(api, conversationId, message, name, quote))
       )
 
-  private def messageNode(message: ChatMessage, peerName: String): HtmlElement =
+  private def messageNode(
+    api: ApiClient,
+    conversationId: String,
+    message: ChatMessage,
+    peerName: String,
+    quote: Var[Option[(Long, String)]]
+  ): HtmlElement =
     val own        = message.author == "me"
+    val deleted    = message.state == "deleted"
     val stateClass = if own then message.state else "received"
     div(
       cls := s"message ${if own then "own" else "peer"} $stateClass",
@@ -131,9 +194,41 @@ object ChatPanel:
         div(
           cls   := "message-meta",
           span(if own then "你" else peerName),
-          span(TimeFormat.clock(message.createdAt))
+          span(TimeFormat.clock(message.createdAt)),
+          if deleted then span()
+          else
+            button(
+              cls        := "message-action",
+              tpe        := "button",
+              aria.label := "删除这条消息",
+              onClick --> (_ =>
+                if dom.window.confirm("删除这条消息？默认同时从我的其他设备删除；其他设备会先请求确认。") then
+                  api.deleteMessage(conversationId, message.id, propagate = true).onComplete {
+                    case scala.util.Success(_) => ()
+                    case scala.util.Failure(_) => ()
+                  }
+              ),
+              "删除"
+            )
+          ,
+          if deleted then span()
+          else
+            button(
+              cls        := "message-action",
+              tpe        := "button",
+              aria.label := "引用这条消息",
+              onClick --> (_ => quote.set(Some((message.id, message.body.take(80))))),
+              "引用"
+            )
         ),
-        div(cls := "bubble", message.body),
+        message.quote
+          .filter(_.excerpt.nonEmpty)
+          .map { quote =>
+            div(cls := "quote-block", span(cls := "quote-label", "引用"), span(quote.excerpt))
+          }
+          .getOrElse(span()),
+        if deleted then div(cls := "bubble deleted", "此消息已删除")
+        else div(cls            := "bubble", message.body),
         div(cls := "message-state", if own then stateLabel(message.state) else "")
       )
     )
@@ -159,10 +254,19 @@ object ChatPanel:
     draft: Var[String],
     draftRevision: Var[Long],
     state: Signal[AppState],
+    quote: Var[Option[(Long, String)]],
     send: () => Unit
   ): HtmlElement =
     div(
       cls := "composer",
+      child.maybe <-- quote.signal.map(_.map { case (_, excerpt) =>
+        div(
+          cls := "composer-quote",
+          span(cls   := "quote-label", "引用"),
+          span(excerpt),
+          button(cls := "link-button", tpe := "button", onClick --> (_ => quote.set(None)), "取消")
+        )
+      }),
       div(
         cls := "composer-box",
         textArea(

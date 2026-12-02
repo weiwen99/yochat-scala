@@ -15,8 +15,9 @@ private[store] object StoreCrypto:
   private val EnvelopeMagic: ByteVector = Crypto.ascii("YCE1")
   private val Random                    = new SecureRandom()
 
-  val NonceLength: Int = 12
-  val TagLength: Int   = 16
+  val NonceLength: Int    = 12
+  val TagLength: Int      = 16
+  val EnvelopeHeader: Int = EnvelopeMagic.size.toInt + NonceLength
 
   def randomNonce: IO[Nonce] =
     IO.delay(randomNonceUnsafe())

@@ -64,8 +64,13 @@ private[store] object CompanionMessageRepository:
                |ON CONFLICT(source_id) DO UPDATE SET
                |body = excluded.body, state = excluded.state, created_at = excluded.created_at,
                |sync_seq = excluded.sync_seq, logical_key = excluded.logical_key
+               |WHERE NOT EXISTS (
+               |  SELECT 1 FROM companion_deletions cd
+               |  WHERE cd.conversation_id = excluded.conversation_id AND cd.device_pub = excluded.device_pub
+               |    AND cd.seq = excluded.seq AND cd.state = 'applied'
+               |)
                |""".stripMargin.update.run
-        _          <- Sql.changed(changed)
+        _          <- FC.pure(changed)
         _          <- order match
                         case None        => FC.unit
                         case Some(stamp) =>
@@ -75,6 +80,36 @@ private[store] object CompanionMessageRepository:
                             record.createdAt
                           )
       yield record.copy(sourceId = sourceId)
+    }
+
+  /** Confirm a deletion instruction on A2: overwrite the body of the matching logical-key row, keep the row and its identifier. */
+  def deleteByKey(runtime: StoreRuntime, key: LogicalKey): IO[Either[StorageError, Boolean]] =
+    runtime.run {
+      for
+        row     <- rowByLogicalKey(key.bytes)
+        changed <- row match
+                     case None        => FC.pure(false)
+                     case Some(value) =>
+                       for
+                         nonce      <- FC.delay(StoreCrypto.randomNonceUnsafe())
+                         sealedBody <- fromEither(
+                                         StoreCrypto.seal(
+                                           runtime.keys.companionMessageKey,
+                                           nonce,
+                                           StoreCrypto.companionMessageAad(
+                                             value.sourceId,
+                                             key.conversationId,
+                                             value.authorPub,
+                                             key.authorDevice.bytes,
+                                             key.authorSeq
+                                           ),
+                                           ByteVector.empty
+                                         )
+                                       )
+                         changed    <- sql"""UPDATE companion_messages SET body = $sealedBody, state = ${MessageState.code(MessageState.Deleted)}
+                                       |WHERE source_id = ${value.sourceId}""".stripMargin.update.run
+                       yield changed > 0
+      yield changed
     }
 
   def load(runtime: StoreRuntime, sourceId: Long): IO[Either[StorageError, CompanionMessageRecord]] =

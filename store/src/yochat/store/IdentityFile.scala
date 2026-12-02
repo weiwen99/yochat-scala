@@ -107,6 +107,19 @@ object IdentityFile:
       )
     }
 
+  /** Mint a primary identity around a recovered user key pair; only the device key is fresh. */
+  def generateWithUser(userPrivate: Ed25519Private, userPublic: Ed25519Public): IO[IdentityKeys] =
+    IO.blocking {
+      val device = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
+      IdentityKeys(
+        userPrivate = Some(userPrivate),
+        userPublic = userPublic,
+        devicePrivate = edPrivate(device),
+        devicePublic = edPublic(device),
+        role = IdentityRole.Primary
+      )
+    }
+
   def generateCompanion(userPublic: Ed25519Public): IO[IdentityKeys] =
     IO.blocking {
       val device = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()

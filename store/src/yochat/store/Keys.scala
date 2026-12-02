@@ -42,16 +42,18 @@ object MasterKeyProvider:
 enum KeySource:
 
   case KeyFile(passphrase: Array[Char])
+  case RecoveryPhrase(phrase: Array[Char])
   case Existing(provider: MasterKeyProvider)
   case New(provider: MasterKeyProvider)
 
   override def toString: String =
     this match
-      case KeyFile(_)  => "KeyFile(<redacted>)"
-      case Existing(_) => "Existing(<redacted>)"
-      case New(_)      => "New(<redacted>)"
+      case KeyFile(_)        => "KeyFile(<redacted>)"
+      case RecoveryPhrase(_) => "RecoveryPhrase(<redacted>)"
+      case Existing(_)       => "Existing(<redacted>)"
+      case New(_)            => "New(<redacted>)"
 
-final case class StorePaths(database: Path, identityFile: Path, keyFile: Path):
+final case class StorePaths(database: Path, identityFile: Path, keyFile: Path, recoveryFile: Path):
 
   def directory: Path = database.getParent
 
@@ -61,7 +63,8 @@ object StorePaths:
     StorePaths(
       database = directory.resolve("data.db"),
       identityFile = directory.resolve("identity.bin"),
-      keyFile = directory.resolve("keystore.bin")
+      keyFile = directory.resolve("keystore.bin"),
+      recoveryFile = directory.resolve("recovery.bin")
     )
 
 final case class StoreConfig(paths: StorePaths, keySource: KeySource, clock: Clock)
