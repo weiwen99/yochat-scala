@@ -639,44 +639,44 @@ private[store] object MessageRepository:
     val targets = rows.filterNot(_.state == MessageState.Deleted)
     if targets.isEmpty then FC.pure(None)
     else
-      for
-        syncSeq <- if propagate then Sql.messageSyncSeq else FC.pure(0L)
-        results <- targets.foldLeft(FC.pure(DeleteOutcome(0, Vector.empty))) { (acc, row) =>
-                     acc.flatMap { total =>
-                       for
-                         nonce      <- FC.delay(StoreCrypto.randomNonceUnsafe())
-                         sealedBody <- fromEither(
-                                         StoreCrypto.seal(
-                                           runtime.keys.messageKey(row.sessionId),
-                                           nonce,
-                                           StoreCrypto.messageAad(
-                                             row.conversationId,
-                                             row.sessionId.bytes,
-                                             row.author.bytes,
-                                             row.device.bytes,
-                                             row.seq,
-                                             StoreCrypto.wireHash(row.wire)
-                                           ),
-                                           ByteVector.empty
+      for results <- targets.foldLeft(FC.pure(DeleteOutcome(0, Vector.empty))) { (acc, row) =>
+                       acc.flatMap { total =>
+                         for
+                           nonce      <- FC.delay(StoreCrypto.randomNonceUnsafe())
+                           sealedBody <- fromEither(
+                                           StoreCrypto.seal(
+                                             runtime.keys.messageKey(row.sessionId),
+                                             nonce,
+                                             StoreCrypto.messageAad(
+                                               row.conversationId,
+                                               row.sessionId.bytes,
+                                               row.author.bytes,
+                                               row.device.bytes,
+                                               row.seq,
+                                               StoreCrypto.wireHash(row.wire)
+                                             ),
+                                             ByteVector.empty
+                                           )
                                          )
-                                       )
-                         changed    <-
-                           if propagate then
-                             sql"""UPDATE messages SET body = $sealedBody, state = ${MessageState.code(
-                                   MessageState.Deleted
-                                 )}, sync_seq = $syncSeq
+                           syncSeq    <- if propagate then Sql.messageSyncSeq else FC.pure(0L)
+                           changed    <-
+                             if propagate then
+                               sql"""UPDATE messages SET body = $sealedBody, state = ${MessageState.code(
+                                     MessageState.Deleted
+                                   )}, sync_seq = $syncSeq
                                   |WHERE id = ${row.id} AND state <> ${MessageState.code(MessageState.Deleted)}""".stripMargin.update.run
-                           else sql"""UPDATE messages SET body = $sealedBody, state = ${MessageState.code(MessageState.Deleted)}
+                             else sql"""UPDATE messages SET body = $sealedBody, state = ${MessageState.code(MessageState.Deleted)},
+                                  |  sync_seq = 0
                                   |WHERE id = ${row.id} AND state <> ${MessageState.code(MessageState.Deleted)}""".stripMargin.update.run
-                         _          <- Sql.changed(changed)
-                         _          <- MessageQuoteRepository.clearTargetProgram(runtime, row.conversationId, row.device.bytes, row.seq)
-                       yield
-                         val undelivered =
-                           if row.state == MessageState.Pending || row.state == MessageState.Sent then total.undelivered :+ row.id
-                           else total.undelivered
-                         DeleteOutcome(total.deleted + changed, undelivered)
+                           _          <- Sql.changed(changed)
+                           _          <- MessageQuoteRepository.clearTargetProgram(runtime, row.conversationId, row.device.bytes, row.seq)
+                         yield
+                           val undelivered =
+                             if row.state == MessageState.Pending || row.state == MessageState.Sent then total.undelivered :+ row.id
+                             else total.undelivered
+                           DeleteOutcome(total.deleted + changed, undelivered)
+                       }
                      }
-                   }
       yield Some(results)
 
   private def decode(runtime: StoreRuntime, value: Row): ConnectionIO[MessageRecord] =

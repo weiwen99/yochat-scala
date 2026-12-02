@@ -225,8 +225,8 @@ final class AppEffectExecutor(
                                         append.message.id,
                                         message.conversationId,
                                         value.authorPub.bytes,
-                                        message.devicePub.bytes,
-                                        message.seq,
+                                        value.devicePub.bytes,
+                                        value.seq,
                                         value.excerpt,
                                         append.message.createdAt
                                       )
@@ -300,8 +300,8 @@ final class AppEffectExecutor(
                                                       result.message.id,
                                                       session.conversationId,
                                                       value.authorPub.bytes,
-                                                      message.devicePub.bytes,
-                                                      message.seq,
+                                                      value.devicePub.bytes,
+                                                      value.seq,
                                                       value.excerpt,
                                                       result.message.createdAt
                                                     )

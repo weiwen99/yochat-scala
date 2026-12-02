@@ -54,7 +54,7 @@ private[store] object ContactGroupRepository:
             loaded     <- loadRow(runtime, id)
             record      = loaded
             next        = record.version + 1L
-            _          <- checkHighWater(id, record.version)
+            _          <- Sql.checkHighWater(highWaterKey(id), record.version)
             sealedBlob <- seal(runtime, id, next, clean, deleted = false)
             _          <- sql"UPDATE contact_groups SET sealed = $sealedBlob, version = $next, updated_at = $now WHERE id = ${id.toArray}".update.run
             _          <- Sql.writeMeta(highWaterKey(id), next)
@@ -73,7 +73,7 @@ private[store] object ContactGroupRepository:
         loaded     <- loadRow(runtime, id)
         record      = loaded
         next        = record.version + 1L
-        _          <- checkHighWater(id, record.version)
+        _          <- Sql.checkHighWater(highWaterKey(id), record.version)
         sealedBlob <- seal(runtime, id, next, "", deleted = true)
         _          <- sql"UPDATE contact_groups SET sealed = $sealedBlob, version = $next, updated_at = $now WHERE id = ${id.toArray}".update.run
         _          <- Sql.writeMeta(highWaterKey(id), next)
@@ -108,31 +108,43 @@ private[store] object ContactGroupRepository:
   ): IO[Either[StorageError, Boolean]] =
     runtime.run {
       for
-        _       <- Sql.checkLock(expectedLockGeneration)
-        record  <- loadRow(runtime, id)
-        _       <- if record.deleted then FC.raiseError(new StoreAbort(StorageError.NotFound("group"))) else FC.unit
-        changed <- sql"DELETE FROM contact_group_members WHERE group_id = ${id.toArray} AND user_pub = ${member.bytes.toArray}".update.run
-        _       <- sql"UPDATE contact_groups SET updated_at = $now WHERE id = ${id.toArray}".update.run
+        _          <- Sql.checkLock(expectedLockGeneration)
+        record     <- loadRow(runtime, id)
+        _          <- if record.deleted then FC.raiseError(new StoreAbort(StorageError.NotFound("group"))) else FC.unit
+        next        = record.version + 1L
+        _          <- Sql.checkHighWater(highWaterKey(id), record.version)
+        sealedBlob <- seal(runtime, id, next, record.name, deleted = false)
+        changed    <- sql"DELETE FROM contact_group_members WHERE group_id = ${id.toArray} AND user_pub = ${member.bytes.toArray}".update.run
+        updated    <- sql"""UPDATE contact_groups SET sealed = $sealedBlob, version = $next, updated_at = $now
+                          |WHERE id = ${id.toArray} AND version = ${record.version}""".stripMargin.update.run
+        _          <- Sql.changed(updated)
+        _          <- Sql.writeMeta(highWaterKey(id), next)
       yield changed > 0
     }
 
   def list(runtime: StoreRuntime): IO[Either[StorageError, List[ContactGroupRecord]]] =
-    runtime.run {
-      sql"SELECT id, sealed, version, created_at, updated_at FROM contact_groups ORDER BY created_at"
-        .query[(Array[Byte], Array[Byte], Long, Long, Long)]
-        .to[List]
-        .flatMap(rows =>
-          rows.foldLeft(FC.pure[List[ContactGroupRecord]](List.empty)) { (acc, row) =>
-            acc.flatMap { current =>
-              val id = ByteVector.view(row._1)
-              for
-                members <- membersOf(id)
-                record  <- decode(runtime, id, row._2, row._3, row._4, row._5, members)
-              yield if record.deleted then current else current :+ record
+    runtime
+      .run(
+        sql"SELECT id, sealed, version, created_at, updated_at FROM contact_groups ORDER BY created_at"
+          .query[(Array[Byte], Array[Byte], Long, Long, Long)]
+          .to[List]
+      )
+      .flatMap {
+        case Left(error) => IO.pure(Left(error))
+        case Right(rows) =>
+          rows.foldLeft(IO.pure[Either[StorageError, List[ContactGroupRecord]]](Right(List.empty))) { (acc, row) =>
+            acc.flatMap {
+              case Left(error)   => IO.pure(Left(error))
+              case Right(values) =>
+                val id = ByteVector.view(row._1)
+                runtime.run(loadRow(runtime, id)).map {
+                  case Right(record) if !record.deleted => Right(values :+ record)
+                  case Right(_)                         => Right(values)
+                  case Left(_)                          => Right(values)
+                }
             }
           }
-        )
-    }
+      }
 
   /** Merge a batch from the primary device. Deletions are not applied here (ADR-0015): only present groups with a higher version win. */
   def merge(
@@ -230,12 +242,6 @@ private[store] object ContactGroupRepository:
 
   private def aad(id: ByteVector, version: Long): ByteVector =
     StoreCrypto.aad("yochat-store/contact-group/v1", id, StoreCrypto.u64(version))
-
-  private def checkHighWater(id: ByteVector, version: Long): ConnectionIO[Unit] =
-    Sql.meta(highWaterKey(id)).flatMap {
-      case Some(high) if version < high => FC.raiseError(new StoreAbort(StorageError.StaleGeneration))
-      case _                            => FC.unit
-    }
 
   private def validateName(name: String): Either[StorageError, String] =
     val clean = name.trim

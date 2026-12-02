@@ -8,6 +8,9 @@ class MessageDeletionSpec extends FunSuite:
 
   private val conversation = StoreTestSupport.conversationId()
 
+  private def syncRecord(): DeviceSyncRecord =
+    DeviceSyncRecord(StoreTestSupport.edPublic(), StoreTestSupport.key32().bytes, 0L, 0L, scodec.bits.ByteVector.empty, 0L, 0L)
+
   private def seed(store: Store, session: yochat.core.RatchetState, text: String, seq: Long, state: MessageState): IO[MessageRecord] =
     for
       _      <- store.insertContact(session.peerUserPub, StoreTestSupport.contact(), 0L)
@@ -89,7 +92,11 @@ class MessageDeletionSpec extends FunSuite:
           _        <- store.deleteMessage(conversation, original.id, propagate = true, expectedLockGeneration = 0L)
           after    <- store.loadQuotes(Vector(reply.id))
         yield
-          assertEquals(StoreTestSupport.right(before).get(reply.id).map(_.excerpt), Some("original text"))
+          val beforeRecord = StoreTestSupport.right(before).getOrElse(reply.id, throw new AssertionError("quote missing"))
+          assertEquals(beforeRecord.excerpt, "original text")
+          assertEquals(beforeRecord.quotedAuthorPub, original.authorPub.bytes)
+          assertEquals(beforeRecord.quotedDevicePub, original.devicePub.bytes)
+          assertEquals(beforeRecord.quotedSeq, original.seq)
           assertEquals(StoreTestSupport.right(after).get(reply.id).map(_.excerpt), Some(""))
       }
     finally StoreTestSupport.deleteTree(directory)
@@ -108,6 +115,52 @@ class MessageDeletionSpec extends FunSuite:
           val value = StoreTestSupport.right(preview)
           assertEquals(value.count, 2)
           assert(value.firstAt.isDefined && value.lastAt.isDefined)
+      }
+    finally StoreTestSupport.deleteTree(directory)
+  }
+
+  test("a range delete over more than 256 rows stamps a distinct sync seq on every row") {
+    val directory = StoreTestSupport.temporaryDirectory("yochat-delete-range-sync-")
+    val session   = StoreTestSupport.state(safetyVerified = false)
+    val total     = 300
+    try
+      StoreTestSupport.withStore(directory) { store =>
+        for
+          _       <- store.insertDeviceSync(syncRecord(), 0L)
+          _       <- (1 to total).toVector.foldLeft(IO.pure(Vector.empty[MessageRecord])) { (acc, index) =>
+                       acc.flatMap(values =>
+                         seed(store, session, s"secret-$index", index.toLong, MessageState.Received).map(values :+ _)
+                       )
+                     }
+          outcome <- store.deleteMessageRange(conversation, None, None, propagate = true, expectedLockGeneration = 0L)
+          seqs    <- store.messageSyncSeqs(0L)
+          highest <- store.maxMessageSyncSeq
+        yield
+          assertEquals(StoreTestSupport.right(outcome).deleted, total)
+          val mapping = StoreTestSupport.right(seqs)
+          assertEquals(mapping.size, total)
+          assertEquals(mapping.values.toSet.size, total)
+          assert(mapping.values.forall(_ > total.toLong))
+          assertEquals(StoreTestSupport.right(highest), (total * 2).toLong)
+      }
+    finally StoreTestSupport.deleteTree(directory)
+  }
+
+  test("a local-only delete keeps the row out of device sync") {
+    val directory = StoreTestSupport.temporaryDirectory("yochat-delete-local-only-")
+    val session   = StoreTestSupport.state(safetyVerified = false)
+    try
+      StoreTestSupport.withStore(directory) { store =>
+        for
+          _       <- store.insertDeviceSync(syncRecord(), 0L)
+          message <- seed(store, session, "keep local", 1L, MessageState.Received)
+          other   <- seed(store, session, "stay synced", 2L, MessageState.Received)
+          _       <- store.deleteMessage(conversation, message.id, propagate = false, expectedLockGeneration = 0L)
+          seqs    <- store.messageSyncSeqs(0L)
+          highest <- store.maxMessageSyncSeq
+        yield
+          assertEquals(StoreTestSupport.right(seqs).keySet, Set(other.id))
+          assertEquals(StoreTestSupport.right(highest), 2L)
       }
     finally StoreTestSupport.deleteTree(directory)
   }

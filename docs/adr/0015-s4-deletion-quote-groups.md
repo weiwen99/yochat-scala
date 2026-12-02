@@ -54,3 +54,20 @@ S3 的延后清单里有消息删除 5 条、联系人分组 1 条、引用回�
 - 删除的可见范围仍是「本机 + 已确认的本人设备」；对端与备份不在承诺内。
 - 引用使 `DataPayload` 出现 v3；两端需同时升级，对外发布前另立兼容方案。
 - 分组的删除是墓碑语义；A2 只能合并存在项，不能替主设备删除。
+
+## 2026-12-02 修订（实现评审后）
+
+本修订只收紧实现细节，不改变上文的范围与已知缺口。
+
+1. **引用摘录的 AAD 与列**：落盘列为
+   `message_quotes(reply_message_id, quoted_conversation_id, quoted_author_pub, quoted_device_pub, quoted_seq, sealed_excerpt, created_at)`；
+   AAD 改为 `"yochat-store/message-quote/v2"` + reply_message_id + conversation + quoted_author_pub + quoted_device_pub + quoted_seq。
+   加入作者是因为同一被引消息在两端设备上可能有不同作者视图；删除覆盖时必须用行内保存的作者重新封。
+   第 3 节写的 v1 AAD 与缺作者列作废。S4 未发布，已存在的 v1 引用行不做迁移，打开失败按 `UnlockFailed` 处理。
+   反查索引仍是 `(quoted_conversation_id, quoted_device_pub, quoted_seq)`；覆盖时逐行读出 `quoted_author_pub` 参与 AAD。
+2. **删除的同步序号是逐行事实**：`sync_seq` 在每条被删消息上独立递增，不是一次删除共用一个号。
+   `propagate=false` 的「仅本机」把该行 `sync_seq` 置 0（不进入设备同步），而不是保持旧号。
+   范围删除超过 256 条时，每一行都必须拿到自己的新号，否则 A2 的 checkpoint 会漏掉剩余行。
+3. **A2 整批确认逐行执行**：整批确认必须复用单条确认路径，对每条 pending 都覆盖 `companion_messages.body` 并置 `Deleted`；
+   只把 `companion_deletions.state` 批量改成 `applied` 会留下可读正文，不符合第 2 节的承诺。
+4. **引用目标来自被引消息**：发送引用时，`authorPub`/`devicePub`/`seq` 必须解析自被引消息记录，不能取回复自身的字段。

@@ -77,11 +77,79 @@ object DevicesPanel:
         }
       ),
       pairingSection(api, ui),
+      recoverySection(api),
       div(
         cls := "contacts-foot",
         span("配对码只用于一次配对；移除设备不会远程擦除旧副本"),
         span("同步仍需主设备在线")
       )
+    )
+
+  private def recoverySection(api: ApiClient): HtmlElement =
+    val passphrase = Var("")
+    val words      = Var(Vector.empty[String])
+    val error      = Var(Option.empty[String])
+
+    def download(encoded: String): Unit =
+      val anchor =
+        org.scalajs.dom.document.createElement("a").asInstanceOf[org.scalajs.dom.HTMLAnchorElement] // scalafix:ok DisableSyntax.asInstanceOf
+      anchor.href = s"data:application/octet-stream;base64,$encoded"
+      anchor.download = "yochat-recovery.bin"
+      anchor.click()
+      ()
+
+    div(
+      cls := "recovery-settings",
+      h2("恢复短语"),
+      p("恢复短语只在创建时主动展示。再次查看需要输入本机口令；它不恢复历史，只有短语、没有恢复文件也不能在新设备恢复。"),
+      input(
+        tpe         := "password",
+        cls         := "text-input",
+        placeholder := "本机口令",
+        value <-- passphrase,
+        onInput.mapToValue --> passphrase
+      ),
+      div(
+        cls         := "panel-foot",
+        button(
+          cls := "link-button",
+          tpe := "button",
+          onClick --> (_ =>
+            error.set(None)
+            api.revealRecovery(passphrase.now()).onComplete {
+              case Success(value) => words.set(value)
+              case Failure(fail)  => error.set(Some(api.describeError(fail)))
+            }
+          ),
+          "查看短语"
+        ),
+        button(
+          cls := "link-button",
+          tpe := "button",
+          onClick --> (_ =>
+            error.set(None)
+            api.exportRecovery(passphrase.now()).onComplete {
+              case Success(encoded) if encoded.nonEmpty => download(encoded)
+              case Success(_)                           => error.set(Some("没有可导出的恢复文件。"))
+              case Failure(fail)                        => error.set(Some(api.describeError(fail)))
+            }
+          ),
+          "导出恢复文件"
+        )
+      ),
+      child.maybe <-- words.signal.map { value =>
+        if value.isEmpty then None
+        else
+          Some(
+            div(
+              cls := "recovery-words",
+              value.zipWithIndex.map { case (word, index) =>
+                div(cls := "recovery-word", span(cls := "recovery-index", s"${index + 1}"), span(word))
+              }
+            )
+          )
+      },
+      child.maybe <-- error.signal.map(_.map(message => p(cls := "form-error", message)))
     )
 
   private def deviceCard(

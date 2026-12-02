@@ -336,3 +336,49 @@ final class S2StoreSpec extends FunSuite:
         .unsafeRunSync()
     finally StoreTestSupport.deleteTree(directory)
   }
+
+  test("confirming all pending companion deletions wipes every projected body") {
+    val directory = StoreTestSupport.temporaryDirectory("yochat-s2-confirm-all-")
+    try
+      StoreTestSupport.withStore(directory) { store =>
+        val conversation = StoreTestSupport.conversationId(17)
+        val device       = StoreTestSupport.edPair().publicKey
+        val first        = CompanionMessageRecord(
+          101L,
+          conversation,
+          StoreTestSupport.edPublic(),
+          device,
+          1L,
+          StoreTestSupport.body("first"),
+          MessageState.Received,
+          100L,
+          1L,
+          Some(yochat.core.s2.LogicalKey(conversation, device, 1L))
+        )
+        val second       = first.copy(
+          sourceId = 102L,
+          seq = 2L,
+          body = StoreTestSupport.body("second"),
+          logicalKey = Some(yochat.core.s2.LogicalKey(conversation, device, 2L))
+        )
+        for
+          _       <- store.upsertCompanionMessage(first)
+          _       <- store.upsertCompanionMessage(second)
+          _       <- store.recordCompanionDeletion(conversation, device.bytes, 1L, 200L)
+          _       <- store.recordCompanionDeletion(conversation, device.bytes, 2L, 201L)
+          before  <- store.pendingCompanionDeletions
+          applied <- store.confirmAllCompanionDeletions
+          after   <- store.pendingCompanionDeletions
+          first   <- store.loadCompanionMessage(101L)
+          second  <- store.loadCompanionMessage(102L)
+        yield
+          assertEquals(StoreTestSupport.right(before).map(_.seq), List(1L, 2L))
+          assertEquals(StoreTestSupport.right(applied), 2)
+          assertEquals(StoreTestSupport.right(after), Nil)
+          assertEquals(StoreTestSupport.right(first).state, MessageState.Deleted)
+          assertEquals(StoreTestSupport.right(first).body, scodec.bits.ByteVector.empty)
+          assertEquals(StoreTestSupport.right(second).state, MessageState.Deleted)
+          assertEquals(StoreTestSupport.right(second).body, scodec.bits.ByteVector.empty)
+      }
+    finally StoreTestSupport.deleteTree(directory)
+  }

@@ -475,10 +475,9 @@ final class AppService private (
           for
             records <- running.store.listRecentMessages(conversationId, math.min(1_000, limit + AppLimits.MaxBuffered))
             orders  <- running.store.listMessageOrders(conversationId)
-            quotes  <- running.store.listRecentMessages(conversationId, math.min(1_000, limit + AppLimits.MaxBuffered)).flatMap {
+            quotes  <- records match
                          case Left(error)   => IO.pure(Left(error))
                          case Right(values) => running.store.loadQuotes(values.map(_.id).toVector)
-                       }
           yield (records, orders, quotes) match
             case (Left(error), _, _)                                  => Left(ServiceError.StoreFailed(error.code))
             case (_, Left(error), _)                                  => Left(ServiceError.StoreFailed(error.code))
@@ -876,35 +875,37 @@ final class AppService private (
   def createRecovery: IO[Either[ServiceError, Value]] =
     withUnlockedEither { running =>
       running.store.recoveryFilePresent.flatMap { present =>
-        if present then IO.pure(Left(ServiceError.BadRequest("already-exists")))
-        else
-          for
-            words     <- RecoveryPhrase.generate
-            positions <- IO.delay {
-                           val all    = new SecureRandom()
-                           val buffer = scala.collection.mutable.ArrayBuffer.from(0 until RecoveryPhrase.WordCount)
-                           val picked = (0 until 3).map { _ =>
-                             val index = all.nextInt(buffer.length)
-                             buffer.remove(index)
+        running.store.recoveryAck.flatMap { ack =>
+          if present && ack.getOrElse(false) then IO.pure(Left(ServiceError.BadRequest("already-exists")))
+          else
+            for
+              words     <- RecoveryPhrase.generate
+              positions <- IO.delay {
+                             val all    = new SecureRandom()
+                             val buffer = scala.collection.mutable.ArrayBuffer.from(0 until RecoveryPhrase.WordCount)
+                             val picked = (0 until 3).map { _ =>
+                               val index = all.nextInt(buffer.length)
+                               buffer.remove(index)
+                             }
+                             picked.sorted.toVector
                            }
-                           picked.sorted.toVector
-                         }
-            now       <- IO.realTime.map(_.toMillis)
-            _         <- running.store.writeRecoveryChallenge(Store.RecoveryChallenge(positions, now, 0))
-            created   <- running.store.createRecoveryFile(words)
-            result    <- created match
-                           case Left(error) =>
-                             running.store.clearRecoveryChallenge.as(Left(ServiceError.StoreFailed(error.code)))
-                           case Right(_)    =>
-                             IO.pure(
-                               Right(
-                                 ujson.Obj(
-                                   "words"     -> ujson.Arr(words.map(ujson.Str.apply)*),
-                                   "positions" -> ujson.Arr(positions.map(value => ujson.Num(value.toDouble))*)
+              now       <- IO.realTime.map(_.toMillis)
+              _         <- running.store.writeRecoveryChallenge(Store.RecoveryChallenge(positions, now, 0))
+              created   <- running.store.createRecoveryFile(words)
+              result    <- created match
+                             case Left(error) =>
+                               running.store.clearRecoveryChallenge.as(Left(ServiceError.StoreFailed(error.code)))
+                             case Right(_)    =>
+                               IO.pure(
+                                 Right(
+                                   ujson.Obj(
+                                     "words"     -> ujson.Arr(words.map(ujson.Str.apply)*),
+                                     "positions" -> ujson.Arr(positions.map(value => ujson.Num(value.toDouble))*)
+                                   )
                                  )
                                )
-                             )
-          yield result
+            yield result
+        }
       }
     }
 
@@ -948,9 +949,10 @@ final class AppService private (
   def ackRecovery(passphrase: Array[Char]): IO[Either[ServiceError, Value]] =
     withUnlockedEither { running =>
       running.store.verifyPassphrase(passphrase).flatMap {
-        case Left(error)  => IO.pure(Left(ServiceError.StoreFailed(error.code)))
-        case Right(false) => IO.pure(Left(ServiceError.UnlockFailed))
-        case Right(true)  =>
+        case Left(yochat.store.StorageError.UnlockFailed) => IO.pure(Left(ServiceError.UnlockFailed))
+        case Left(error)                                  => IO.pure(Left(ServiceError.StoreFailed(error.code)))
+        case Right(false)                                 => IO.pure(Left(ServiceError.UnlockFailed))
+        case Right(true)                                  =>
           running.store.recoveryFilePresent.flatMap { present =>
             if !present then IO.pure(Left(ServiceError.BadRequest("no-recovery-file")))
             else running.store.markRecoveryAck.as(Right(ujson.Obj("acknowledged" -> true)))
@@ -961,9 +963,10 @@ final class AppService private (
   def revealRecovery(passphrase: Array[Char]): IO[Either[ServiceError, Value]] =
     withUnlockedEither { running =>
       running.store.verifyPassphrase(passphrase).flatMap {
-        case Left(error)  => IO.pure(Left(ServiceError.StoreFailed(error.code)))
-        case Right(false) => IO.pure(Left(ServiceError.UnlockFailed))
-        case Right(true)  =>
+        case Left(yochat.store.StorageError.UnlockFailed) => IO.pure(Left(ServiceError.UnlockFailed))
+        case Left(error)                                  => IO.pure(Left(ServiceError.StoreFailed(error.code)))
+        case Right(false)                                 => IO.pure(Left(ServiceError.UnlockFailed))
+        case Right(true)                                  =>
           running.store.revealRecoveryPhrase.map {
             case Left(error)  => Left(ServiceError.StoreFailed(error.code))
             case Right(words) => Right(ujson.Obj("words" -> ujson.Arr(words.map(ujson.Str.apply)*)))
@@ -974,9 +977,10 @@ final class AppService private (
   def exportRecoveryFile(passphrase: Array[Char]): IO[Either[ServiceError, Value]] =
     withUnlockedEither { running =>
       running.store.verifyPassphrase(passphrase).flatMap {
-        case Left(error)  => IO.pure(Left(ServiceError.StoreFailed(error.code)))
-        case Right(false) => IO.pure(Left(ServiceError.UnlockFailed))
-        case Right(true)  =>
+        case Left(yochat.store.StorageError.UnlockFailed) => IO.pure(Left(ServiceError.UnlockFailed))
+        case Left(error)                                  => IO.pure(Left(ServiceError.StoreFailed(error.code)))
+        case Right(false)                                 => IO.pure(Left(ServiceError.UnlockFailed))
+        case Right(true)                                  =>
           running.store.recoveryFileBytes.map {
             case Left(error)  => Left(ServiceError.StoreFailed(error.code))
             case Right(bytes) => Right(ujson.Obj("recoveryFile" -> Base64.getEncoder.encodeToString(bytes.toArray)))

@@ -32,7 +32,7 @@ private[store] object MessageQuoteRepository:
                           StoreCrypto.seal(
                             runtime.keys.quoteKey,
                             nonce,
-                            aad(replyMessageId, quotedConversationId, quotedDevicePub, quotedSeq),
+                            aad(replyMessageId, quotedConversationId, quotedAuthorPub, quotedDevicePub, quotedSeq),
                             ByteVector.view(excerpt.getBytes(java.nio.charset.StandardCharsets.UTF_8))
                           )
                         )
@@ -87,22 +87,24 @@ private[store] object MessageQuoteRepository:
     quotedDevicePub: ByteVector,
     quotedSeq: Long
   ): ConnectionIO[Int] =
-    sql"""SELECT reply_message_id FROM message_quotes
+    sql"""SELECT reply_message_id, quoted_author_pub FROM message_quotes
            |WHERE quoted_conversation_id = ${quotedConversationId.toArray}
            |  AND quoted_device_pub = ${quotedDevicePub.toArray} AND quoted_seq = $quotedSeq
            |""".stripMargin
-      .query[Long]
+      .query[(Long, Array[Byte])]
       .to[List]
-      .flatMap(ids =>
-        ids.foldLeft(FC.pure(0)) { (acc, id) =>
+      .flatMap(rows =>
+        rows.foldLeft(FC.pure(0)) { (acc, row) =>
           acc.flatMap { total =>
+            val id     = row._1
+            val author = ByteVector.view(row._2)
             for
               nonce      <- FC.delay(StoreCrypto.randomNonceUnsafe())
               sealedBody <- fromEither(
                               StoreCrypto.seal(
                                 runtime.keys.quoteKey,
                                 nonce,
-                                aad(id, quotedConversationId, quotedDevicePub, quotedSeq),
+                                aad(id, quotedConversationId, author, quotedDevicePub, quotedSeq),
                                 ByteVector.empty
                               )
                             )
@@ -125,7 +127,7 @@ private[store] object MessageQuoteRepository:
       plain   <- fromEither(
                    StoreCrypto.open(
                      runtime.keys.quoteKey,
-                     aad(replyMessageId, quotedConversationId, quotedDevicePub, quotedSeq),
+                     aad(replyMessageId, quotedConversationId, quotedAuthorPub, quotedDevicePub, quotedSeq),
                      sealedBody
                    )
                  )
@@ -140,13 +142,15 @@ private[store] object MessageQuoteRepository:
   private def aad(
     replyMessageId: Long,
     quotedConversationId: ByteVector,
+    quotedAuthorPub: ByteVector,
     quotedDevicePub: ByteVector,
     quotedSeq: Long
   ): ByteVector =
     StoreCrypto.aad(
-      "yochat-store/message-quote/v1",
+      "yochat-store/message-quote/v2",
       StoreCrypto.u64(replyMessageId),
       quotedConversationId,
+      quotedAuthorPub,
       quotedDevicePub,
       StoreCrypto.u64(quotedSeq)
     )

@@ -173,7 +173,7 @@ object ChatPanel:
           context.thisNode.ref.scrollTop = context.thisNode.ref.scrollHeight
         },
         div(cls := "date-rule", span(TimeFormat.day(messages.head.createdAt))),
-        messages.map(message => messageNode(api, conversationId, message, name, quote))
+        messages.filterNot(_.state == "deleted").map(message => messageNode(api, conversationId, message, name, quote))
       )
 
   private def messageNode(

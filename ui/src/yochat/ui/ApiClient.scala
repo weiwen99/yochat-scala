@@ -273,11 +273,16 @@ final class ApiClient:
   def startRekey(sessionId: String): Future[Unit] =
     post(s"/api/rekey/$sessionId", ujson.Obj()).map(_ => ())
 
-  def deleteMessage(conversationId: String, messageId: Long, propagate: Boolean): Future[Unit] =
+  final case class DeletionResult(deleted: Int, boundary: String, cancelled: Int)
+
+  def deleteMessage(conversationId: String, messageId: Long, propagate: Boolean): Future[DeletionResult] =
     post(
       s"/api/conversations/$conversationId/messages/delete",
       ujson.Obj("messageId" -> messageId, "propagate" -> propagate)
-    ).map(_ => loadMessages(conversationId))
+    ).map { value =>
+      loadMessages(conversationId)
+      parseDeletion(value)
+    }
 
   def previewDeletion(conversationId: String, afterMs: Option[Long], beforeMs: Option[Long]): Future[(Int, Option[Long], Option[Long])] =
     val query = (afterMs.map(value => s"after=$value").toVector ++ beforeMs.map(value => s"before=$value").toVector).mkString("&")
@@ -289,11 +294,26 @@ final class ApiClient:
         (count, first, last)
     }
 
-  def deleteRange(conversationId: String, afterMs: Option[Long], beforeMs: Option[Long], propagate: Boolean): Future[Unit] =
+  def deleteRange(
+    conversationId: String,
+    afterMs: Option[Long],
+    beforeMs: Option[Long],
+    propagate: Boolean
+  ): Future[DeletionResult] =
     val body = ujson.Obj("propagate" -> propagate, "deleteAll" -> (afterMs.isEmpty && beforeMs.isEmpty))
     afterMs.foreach(value => body("afterMs") = value)
     beforeMs.foreach(value => body("beforeMs") = value)
-    post(s"/api/conversations/$conversationId/messages/delete", body).map(_ => loadMessages(conversationId))
+    post(s"/api/conversations/$conversationId/messages/delete", body).map { value =>
+      loadMessages(conversationId)
+      parseDeletion(value)
+    }
+
+  private def parseDeletion(value: Value): DeletionResult =
+    DeletionResult(
+      value.obj.get("deleted").collect { case ujson.Num(number) => number.toInt }.getOrElse(0),
+      value.obj.get("boundary").collect { case ujson.Str(text) => text }.getOrElse("none"),
+      value.obj.get("cancelled").collect { case ujson.Num(number) => number.toInt }.getOrElse(0)
+    )
 
   def createGroup(name: String): Future[Unit] =
     post("/api/groups", ujson.Obj("name" -> name)).map(_ => loadSession())

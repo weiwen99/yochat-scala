@@ -114,8 +114,8 @@ object DataPayload:
     for
       (version, r1) <- CanonicalReader(value).u8
       _             <-
-                       if version == LegacyVersion || version == OrderVersion || version == Version then Right(())
-                       else Left(CoreError.InvalidVersion(version))
+        if version == LegacyVersion || version == OrderVersion || version == Version then Right(())
+        else Left(CoreError.InvalidVersion(version))
       (flags, r2)   <- r1.u8
       validFlags     =
         if version == LegacyVersion then flags == 0 || flags == FlagsBinding

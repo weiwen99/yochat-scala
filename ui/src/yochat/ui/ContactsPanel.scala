@@ -150,6 +150,44 @@ object ContactsPanel:
               span(cls := "code-value plain", contact.note.filter(_.nonEmpty).getOrElse("未设置"))
             )
           ),
+          if state.readOnly || state.groups.isEmpty then div()
+          else
+            div(
+              cls := "contact-codes",
+              div(
+                span(cls := "code-label", "分组"),
+                span(
+                  cls    := "code-value plain",
+                  state.groups.filter(_.members.contains(contact.userPub)).map(_.name).mkString("、") match
+                    case ""    => "未分组"
+                    case value => value
+                )
+              ),
+              button(
+                cls := "link-button",
+                tpe := "button",
+                onClick --> (_ =>
+                  val names = state.groups.map(_.name).mkString("、")
+                  Option(dom.window.prompt(s"可用分组：$names\n输入分组名加入；输入 -分组名 移除", state.groups.headOption.map(_.name).getOrElse("")))
+                    .map(_.trim)
+                    .filter(_.nonEmpty)
+                    .foreach { value =>
+                      val remove = value.startsWith("-")
+                      val name   = value.stripPrefix("-").trim
+                      state.groups.find(_.name == name).foreach { group =>
+                        val action =
+                          if remove then api.removeGroupMember(group.id, contact.userPub) else api.addGroupMember(group.id, contact.userPub)
+                        action.onComplete {
+                          case Success(_)    => ()
+                          case Failure(fail) => ui.failure(api.describeError(fail))
+                        }
+                      }
+                    }
+                ),
+                "管理分组"
+              )
+            )
+          ,
           if contact.devices.nonEmpty then
             div(
               cls      := "contact-codes",

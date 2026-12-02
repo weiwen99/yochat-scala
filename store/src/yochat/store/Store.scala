@@ -771,7 +771,17 @@ final class Store private[store] (
     CompanionDeletionRepository.dismiss(runtime, conversationId, devicePub, seq)
 
   def confirmAllCompanionDeletions: IO[Either[StorageError, Int]] =
-    CompanionDeletionRepository.confirmAll(runtime)
+    pendingCompanionDeletions.flatMap {
+      case Left(error)   => IO.pure(Left(error))
+      case Right(values) =>
+        values.foldLeft(IO.pure[Either[StorageError, Int]](Right(0))) { (acc, entry) =>
+          acc.flatMap {
+            case Left(error)  => IO.pure(Left(error))
+            case Right(total) =>
+              confirmCompanionDeletion(entry.conversationId, entry.devicePub, entry.seq).map(_.map(value => total + (if value then 1 else 0)))
+          }
+        }
+    }
 
   def dismissAllCompanionDeletions: IO[Either[StorageError, Int]] =
     CompanionDeletionRepository.dismissAll(runtime)
@@ -1000,16 +1010,18 @@ object Store:
 
   private def unlockInstanceWithPhrase(config: StoreConfig, phrase: Array[Char]): IO[Either[StorageError, Prepared]] =
     val words = RecoveryPhrase.normalize(new String(phrase)).split(" ").toVector.filter(_.nonEmpty)
-    RecoveryFile.unlockWithPhrase(config.paths.recoveryFile, words).flatMap {
-      case Left(error)   => IO.pure(Left(error))
-      case Right(master) =>
-        val keys = StoreKeys.from(master)
-        IdentityFile.load(config.paths.identityFile, keys.identityKey).map {
-          case Right(identity) if identity.hasUserPrivate =>
-            Right(Prepared(config.paths, keys, master, identity, isNew = false, config.clock))
-          case _                                          => Left(StorageError.UnlockFailed)
-        }
-    }
+    if RecoveryPhrase.decode(RecoveryPhrase.normalize(new String(phrase))).isLeft then IO.pure(Left(StorageError.UnlockFailed))
+    else
+      RecoveryFile.unlockWithPhrase(config.paths.recoveryFile, words).flatMap {
+        case Left(error)   => IO.pure(Left(error))
+        case Right(master) =>
+          val keys = StoreKeys.from(master)
+          IdentityFile.load(config.paths.identityFile, keys.identityKey).map {
+            case Right(identity) if identity.hasUserPrivate =>
+              Right(Prepared(config.paths, keys, master, identity, isNew = false, config.clock))
+            case _                                          => Left(StorageError.UnlockFailed)
+          }
+      }
 
   private def loadExisting(config: StoreConfig, provider: MasterKeyProvider): IO[Either[StorageError, Prepared]] =
     provider.load.attempt.flatMap {
@@ -1074,28 +1086,48 @@ object Store:
             RecoveryFile.restoreKeys(paths.recoveryFile, phrase).flatMap {
               case Left(error)                   => IO.pure(Left(error))
               case Right((userPrivate, userPub)) =>
+                // Stage every artifact beside its final name, then move into place, so a failure never leaves a half-restored instance
+                // that the next unlock would mistake for an existing one.
+                val suffix         = s".restore-${java.lang.System.nanoTime()}"
+                val stagedId       = paths.identityFile.resolveSibling(paths.identityFile.getFileName.toString + suffix)
+                val stagedKey      = paths.keyFile.resolveSibling(paths.keyFile.getFileName.toString + suffix)
+                val stagedRecovery = paths.recoveryFile.resolveSibling(paths.recoveryFile.getFileName.toString + suffix)
+                val cleanup        = IO.blocking {
+                  List(stagedId, stagedKey, stagedRecovery, paths.identityFile, paths.keyFile)
+                    .foreach(path => Files.deleteIfExists(path))
+                }
                 (for
                   _               <- SecureFiles.ensureDirectory(paths.directory)
                   master          <- MasterKey.random
                   identity        <- IdentityFile.generateWithUser(userPrivate, userPub)
                   keys             = StoreKeys.from(master)
-                  createdIdentity <- IdentityFile.create(paths.identityFile, identity, keys.identityKey)
+                  createdIdentity <- IdentityFile.create(stagedId, identity, keys.identityKey)
                   createdKey      <- createdIdentity match
                                        case Left(error) => IO.pure(Left(error))
-                                       case Right(_)    => KeyFile.createWith(paths.keyFile, newPassphrase, master)
+                                       case Right(_)    => KeyFile.createWith(stagedKey, newPassphrase, master)
                   createdRecovery <- createdKey match
                                        case Left(error) => IO.pure(Left(error))
                                        case Right(_)    =>
-                                         RecoveryFile.create(paths.recoveryFile, phrase, master, userPrivate, userPub, keys.identityKey)
-                yield createdRecovery.map(_ => true)).flatMap {
-                  case Right(value) => IO.pure(Right(value))
-                  case Left(error)  =>
-                    IO.blocking {
-                      Files.deleteIfExists(paths.identityFile)
-                      Files.deleteIfExists(paths.keyFile)
-                      ()
-                    }.as(Left(error))
-                }
+                                         RecoveryFile.create(stagedRecovery, phrase, master, userPrivate, userPub, keys.identityKey)
+                  moved           <- createdRecovery match
+                                       case Left(error) => IO.pure(Left(error))
+                                       case Right(_)    =>
+                                         IO.blocking {
+                                           Files.move(stagedId, paths.identityFile, StandardCopyOption.REPLACE_EXISTING)
+                                           Files.move(stagedKey, paths.keyFile, StandardCopyOption.REPLACE_EXISTING)
+                                           Files.move(stagedRecovery, paths.recoveryFile, StandardCopyOption.REPLACE_EXISTING)
+                                           true
+                                         }.attempt
+                                           .map {
+                                             case Right(_) => Right(true)
+                                             case Left(_)  => Left(StorageError.StorageFailure)
+                                           }
+                yield moved)
+                  .flatMap {
+                    case Right(value) => IO.pure(Right(value))
+                    case Left(error)  => cleanup.as(Left(error))
+                  }
+                  .handleErrorWith(_ => cleanup.as(Left(StorageError.StorageFailure)))
             }
         }
     }
@@ -1106,7 +1138,9 @@ object Store:
   def resetInstance(directory: Path, nowMs: Long): IO[Either[StorageError, Path]] =
     IO.blocking {
       val paths   = StorePaths.under(directory)
-      val files   = Vector(paths.database, paths.identityFile, paths.keyFile, paths.recoveryFile)
+      val wal     = paths.database.resolveSibling(paths.database.getFileName.toString + "-wal")
+      val shm     = paths.database.resolveSibling(paths.database.getFileName.toString + "-shm")
+      val files   = Vector(paths.database, wal, shm, paths.identityFile, paths.keyFile, paths.recoveryFile)
       val present = files.filter(Files.exists(_))
       if present.isEmpty then Left(StorageError.NotFound("instance"))
       else

@@ -37,7 +37,9 @@ final case class ContactGroupRecord(
   createdAt: Long,
   updatedAt: Long,
   deleted: Boolean
-)
+):
+
+  override def toString: String = s"ContactGroupRecord(id=${id.toHex.take(8)}, version=$version, members=${members.size}, deleted=$deleted)"
 
 final case class MessageQuoteRecord(
   replyMessageId: Long,
@@ -46,7 +48,9 @@ final case class MessageQuoteRecord(
   quotedDevicePub: ByteVector,
   quotedSeq: Long,
   excerpt: String
-)
+):
+
+  override def toString: String = s"MessageQuoteRecord(reply=$replyMessageId, quotedSeq=$quotedSeq, excerptBytes=${excerpt.length})"
 
 final case class SessionRecord(
   state: RatchetState,
