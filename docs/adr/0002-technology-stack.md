@@ -1,6 +1,6 @@
 # 技术栈：Scala 3 + Pekko + ScalaJS/Laminar + Electron，A-first 无 Rust
 
-**状态**: accepted (2026-11-20；同日增补 effect boundary)
+**状态**: superseded by [ADR-0014](0014-technology-stack-revision.md) (2026-12-02；存储节此前已由 ADR-0007 取代；原文保留为历史记录)
 
 ## 背景
 

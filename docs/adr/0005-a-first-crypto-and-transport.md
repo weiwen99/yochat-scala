@@ -57,3 +57,7 @@ SPIKE messages=1000 total=1001 reconnect=true aliceSent=1001 aliceAcked=1001 ela
 - B 不触发；不引入 iroh/p2panda sidecar。若最终方案评审无法在 S1 预算内满足安全门，再回到 ADR-0002 的 B 或重新设计。
 - 下一步：storage/state spike（SQLCipher 或应用层 AEAD、重启不丢、应用锁），shell spike（Electron/JVM/冷启动/内存），以及正式的两方棘轮设计 + 评审。最终 S1 方案见 `0006-s1-encryption-scheme.md`；本 ADR 只记录 A-first 可行性，不改写为最终协议。
 - `spike/` 保留为可复现的可行性证据；生产代码不复用它的可变链实现，只复用已验证的原语选择与测试口径。
+
+## 2026-12-02 附注：B 触发只按三项命名 gate
+
+本 ADR 背景里「无法通过 S1 验收、安全门与性能门」是 2026-11-20 的宽口径。现行口径以 ADR-0014 为准：只有三项命名 gate（relay-only 传输 1,000 条 <5s、安全门、无 Rust 依赖）失败才切 B；冷启动、内存、存储、壳/UI 失败各自走自己的 spike 决策，不触发 B。

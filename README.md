@@ -78,7 +78,7 @@ One user, one contact, one device each: add friend, single chat, write-before-se
 
 ## Stack
 
-Scala 3 + Mill + JDK 25; Pekko HTTP for the local service; ScalaJS + Laminar for the UI; Electron for the desktop shell. No Rust in our product code. If the JVM-only path fails the S1 acceptance, the fallback is an iroh/p2panda sidecar per ADR-0002.
+Scala 3 + Mill + JDK 25; Pekko HTTP for the local service; ScalaJS + Laminar for the UI; Electron for the desktop shell. No Rust in our product code. If the JVM-only path fails one of the three named A-first gates in ADR-0014, the fallback is an iroh/p2panda sidecar.
 
 ## The rewrite is the last one
 
