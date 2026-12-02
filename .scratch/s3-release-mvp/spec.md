@@ -4,6 +4,7 @@
 - 需求编号用 ID 后缀；完整 ID 见 `docs/references/2026-11-20-yochat-reference-study/requirements.md`
 - Status: **S3-A/B/C 均已实现**；八条裁决已由 owner 委派决定（见设计记录的「裁决」）；
   S3-C 的存储取舍与「大量历史」门见 ADR-0013。实现记录见 `impl.md`，测试映射见 `test-parity.md`。
+- 2026-12-02 注：本 spec 里的行预算（30,000）已被 ADR-0014 取消，只作历史记录；S3 已结项，不再据此裁剪范围。
 
 ## 一句话
 

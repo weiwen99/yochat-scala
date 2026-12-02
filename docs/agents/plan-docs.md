@@ -27,7 +27,7 @@ One owner per artifact. A backlog entry exists only until its effort directory e
 
 Design record:
 
-1. `## 规模与交付边界` — the D1 scale table first: requirements / tables / components / configs / person-days / release waves, each with "need vs this plan" and a multiplier + reason. Any dimension over 3× needs an explanation.
+1. `## 规模与交付边界` — the D1 scale table first: requirements / tables / components / configs / person-days / release waves, each with "need vs this plan" and a multiplier + reason. Any dimension over 3× needs an explanation. Also record the current production and test line counts as an observation; they are not a gate.
 2. `## 状态与前序` — draft/frozen/superseded; earlier plans and ADRs it builds on.
 3. `## 背景与缺口` — what exists and what is actually missing.
 4. `## 目标` and `## 非目标与已知约束` — v1 boundaries stated as constraints.
@@ -41,7 +41,7 @@ Implementation record:
 
 1. `## 状态` — implemented, verified, not verified.
 2. `## 交付范围` — behavior actually landed.
-3. `## 文件变更` — one row per touched file.
+3. `## 文件变更` — one row per touched file, plus the production and test line totals at the end of the wave.
 4. `## 关键行为` — invariants, error codes, limits.
 5. `## 验证` — commands actually run and results; local tests are not production acceptance.
 6. `## 已知缺口` — deliberately left out.
@@ -52,5 +52,4 @@ Every plan must name the old documents it supersedes. A plan that only adds docu
 
 ## Current plan
 
-- `docs/plans/2026/11/0001-yochat-rewrite/` — the rewrite design; live spec at `.scratch/yochat-rewrite/spec.md`.
-- `docs/plans/2026/11/0002-m3-structural-hardening/` — draft closure plan for the nine M3 review round-1 risks; live spec at `.scratch/yochat-m3-structural-hardening/spec.md`.
+Plan numbers are registered by the directories under `docs/plans/`; do not keep a second list here.

@@ -33,7 +33,7 @@ YoChat 是一个无账号服务器、端到端加密的 friend-to-friend IM。S1
 
 Scala 3 + Mill + JDK 25；Pekko HTTP 本地服务；ScalaJS + Laminar UI；Electron 桌面壳。**产品代码不写 Rust。**
 
-A-first：JVM-only。A-first 传输/加密 spike 的命名 gate 见 ADR-0002；只有这些 gate 失败才切 B（iroh/p2panda sidecar）。冷启动/内存、存储/重启、壳/UI 的失败各自走自己的 spike 决策，不自动触发 B。不得静默开始写 Rust。
+A-first：JVM-only。A-first 传输/加密 spike 的命名 gate 见 ADR-0014；只有这些 gate 失败才切 B（iroh/p2panda sidecar）。冷启动/内存、存储/重启、壳/UI 的失败各自走自己的 spike 决策，不自动触发 B。不得静默开始写 Rust。
 
 Scala 代码必须遵守 `scala-best-practices`。写、改、重构或评审 Scala 前完整读该 skill 与本次涉及的 `references/`；本仓的 `docs/agents/engineering.md` 只写项目偏离，不替代规范。
 
@@ -57,7 +57,7 @@ Scala 代码必须遵守 `scala-best-practices`。写、改、重构或评审 Sc
 - 所有操作有界结束：等待、队列、重试、广播都有上限和截止；不得死锁或无限等待。
 - 错误通道：`Either[DomainError, A]` > `Try` > 异常；异常只用于不可恢复 bug。
 - 副作用类型默认 cats-effect 3 `IO`；`Future` 只在 Pekko actor/stream/HTTP 适配层出现，并在边界转成 `IO`。不得让 `Future` 泄漏到 `core/`、`store/`、`transport/` 或 UI 服务接口；不得引入第二套 effect 系统。
-- 生产源码文件上限 2,000 行；模块上限 8,000 行；v1 生产代码 ≤30,000 行、测试 ≤15,000 行。超了拆或砍，不接受「先写着」。
+- 生产源码文件上限 2,000 行；模块上限 8,000 行。文件或模块超限必须拆或砍，不接受「先写着」。v1 生产与测试的**总行数不设硬上限**：30,000 行是立项时的估算，2026-12-02 由 owner 取消；总量只作观测记录，增长要说明来源，但不再作为门禁或范围裁剪的自动依据。
 - 每加一个功能，同一提交删掉等量死代码。
 - SQLite 查询必须看查询计划；不得全表扫描 blob；索引与查询一起提交。
 - 具体规范见 `docs/agents/engineering.md`。

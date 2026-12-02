@@ -78,7 +78,7 @@ All waits, queues, retries, broadcasts, and background steps are bounded. Every 
 
 ## Size and deletion
 
-- Production source file ≤2,000 lines; module ≤8,000 lines; v1 production ≤30,000 lines, tests ≤15,000 lines.
+- Production source file ≤2,000 lines; module ≤8,000 lines. There is no hard cap on total v1 production or test lines: the 30,000-line figure was a project-start estimate, retired by the owner on 2026-12-02. Record total size as an observation, not a gate; growth must be explained by a feature, test, or evidence.
 - A change that pushes a file or module over the limit must split or cut in the same change.
 - Every feature commit deletes an equivalent amount of dead code. Dead code means unused public symbols, old paths, duplicated helpers, and comments that describe removed behavior.
 
