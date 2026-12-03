@@ -534,7 +534,7 @@ private[files] object FileProvider:
                   visibleTo(ctx, share, session.requesterUser).flatMap {
                     case false => sendReject(ctx, session, FileError.Unauthorized)
                     case true  =>
-                      FilePaths.list(Path.of(share.meta.rootPath), relative, cursor, limit) match
+                      IO.blocking(FilePaths.list(Path.of(share.meta.rootPath), relative, cursor, limit)).flatMap {
                         case Left(error)    => sendReject(ctx, session, error)
                         case Right(listing) =>
                           val entries                        = listing.entries.map { entry =>
@@ -546,6 +546,7 @@ private[files] object FileProvider:
                             Vector("entries" -> ujson.Arr(entries*), "skipped" -> ujson.Num(listing.skippedSymlinks.toDouble)) ++
                               listing.next.map(value => "next" -> ujson.Str(value))
                           recordBrowse(ctx, session, share) *> sendControl(ctx, session, "list-result", extra*)
+                      }
                   }
             }
     }

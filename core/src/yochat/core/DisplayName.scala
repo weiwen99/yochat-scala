@@ -1,7 +1,8 @@
 package yochat.core
 
 // Name truncation walks UTF-8 code points with a bounded loop.
-// scalafix:off
+// scalafix:off DisableSyntax.var
+// scalafix:off DisableSyntax.while
 
 import java.nio.charset.StandardCharsets
 

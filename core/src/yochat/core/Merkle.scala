@@ -1,7 +1,8 @@
 package yochat.core
 
 // Bottom-up tree construction uses bounded mutable buffers.
-// scalafix:off
+// scalafix:off DisableSyntax.var
+// scalafix:off DisableSyntax.while
 
 import scodec.bits.ByteVector
 

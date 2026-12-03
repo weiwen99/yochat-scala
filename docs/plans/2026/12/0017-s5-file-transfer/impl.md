@@ -10,7 +10,7 @@
 
 - `core`: Merkle tree/proofs, display-name sanitization, `FileDescriptor`, `DataPayload` v4, file attachment.
 - `store`: schema v8 (file sends/shares/grants, transfer records/progress, mirror contents/registrations/consents), `FileRepository`, sealed metadata and Merkle leaves, query indexes and plan tests.
-- `transport`: `FileControl`/`FileChunk` wire kinds and the 4 MiB file-incoming budget.
+- `transport`: `FileControl`/`FileChunk` wire kinds and the 64 MiB / 256-frame file-incoming queue.
 - `files`: path policy (root/traversal/symlink), hashing, AEAD, leases, rate limits, provider/requester/downloader, lifecycle, mirror consent, requester and provider records.
 - `server`: `FileService` in the app lifecycle, effects, runtime payload handling, A2 descriptor projection, HTTP routes, browser upload.
 - `ui`: file cards, attach button (desktop path prompt and browser upload), Files tab, share/create/revoke, browse, download, mirror consent, records delete, transfer station fields.
@@ -27,7 +27,7 @@
 | `./mill ui.fastLinkJS` | PASS |
 | `./mill server.s5e2e` | PASS ~29s: send, download, revoke, expiry, reverse send, share browse/download, provider restart, record delete |
 | `./mill server.s5mirrore2e` | PASS ~50s: C registers as mirror, consent gate, B uses two sources, source A stops mid-transfer, B completes from C |
-| `./mill files.bench` | PASS, 16 MiB hash about 78 MiB/s on the current host |
+| `./mill files.bench` | PASS, 64 MiB hash median about 114 MiB/s on the current host |
 | `./mill files.checkFormat` / `files.fix --check` | PASS |
 | `./mill core/store/transport/server/ui.checkFormat` and `*.fix --check` | PASS |
 
@@ -74,3 +74,15 @@ Object: `git diff d97ef9e...HEAD` plus the review-fix commit. Two axes, separate
 - `ThroughputSpec.G13-partial` fails on this host on baseline `main` as well; it is not treated as an S5 regression.
 - The mirror E2E uses three local processes and a 32 MiB file; it exercises source-offline fallback and C-side service, but not multiple mirrors in one accept (the downloader currently takes the first offer).
 - File-message deletion revokes outbound sends for single-message deletion; range deletion still relies on the message store and does not emit per-send lifecycle frames.
+
+## Review round 2
+
+Object: `git diff cddaf4c..HEAD`. Findings and closure:
+
+- **Fixed**: 4 MiB file-incoming budget contradicted ADR-0017's 64 MiB/256-frame queue; reverted to 64 MiB.
+- **Fixed**: share kind is inferred from the resolved path, so a directory without a trailing slash no longer fails `share-kind`.
+- **Fixed**: `Merkle`/`DisplayName` blanket lint suppression narrowed to `var`/`while`; `FilePaths.list` and `verifyFile` moved to `IO.blocking`.
+- **Fixed**: `files.bench` now hashes 64 MiB with three samples and reports the median (114.5 MiB/s on this host).
+- **Still open**: open-file-handle cap, record-table query plans beyond the two added, `queued` counter, multi-mirror selection, and range-delete per-send lifecycle. These are recorded as deferred, not closed.
+- **Accepted constraint**: 4 concurrent peers × 8 MiB/s equals the 32 MiB/s global cap, so the global token bucket is a guardrail rather than the binding limit.
+- **Accepted constraint**: `Nonce.zero` is only reachable if constructing a 12-byte nonce from 12 random bytes fails; the type check cannot fail for that input, but the fallback is not a security boundary.

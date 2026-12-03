@@ -428,24 +428,22 @@ object FileService:
       case Left(error) => IO.pure(Left(error))
       case Right(root) =>
         val kind = if Files.isDirectory(root) then FileShareKind.Directory else FileShareKind.File
-        if kind != request.kind then IO.pure(Left(FileError.Protocol("share-kind")))
-        else
-          FileService.scopeGrants(request.grants) match
-            case Left(error)   => IO.pure(Left(error))
-            case Right(grants) =>
-              val name    = DisplayName.sanitize(request.displayName.getOrElse(root.getFileName.toString))
-              val content =
-                if kind == FileShareKind.File then FilePaths.hashFile(root).map { case (id, len, _, _) => (Some(id), Some(len)) }
-                else Right((None, None))
-              content.fold(
-                error => IO.pure(Left(error)),
-                { case (contentId, size) =>
-                  val meta = FileShareMeta(root.toString, name, kind, contentId, size)
-                  context.store
-                    .createFileShare(context.identity.device.publicKey, meta, grants, request.expiresAt, context.now)
-                    .map(_.left.map(_ => FileError.Storage))
-                }
-              )
+        FileService.scopeGrants(request.grants) match
+          case Left(error)   => IO.pure(Left(error))
+          case Right(grants) =>
+            val name    = DisplayName.sanitize(request.displayName.getOrElse(root.getFileName.toString))
+            val content =
+              if kind == FileShareKind.File then FilePaths.hashFile(root).map { case (id, len, _, _) => (Some(id), Some(len)) }
+              else Right((None, None))
+            content.fold(
+              error => IO.pure(Left(error)),
+              { case (contentId, size) =>
+                val meta = FileShareMeta(root.toString, name, kind, contentId, size)
+                context.store
+                  .createFileShare(context.identity.device.publicKey, meta, grants, request.expiresAt, context.now)
+                  .map(_.left.map(_ => FileError.Storage))
+              }
+            )
 
   private[files] def scopeGrants(inputs: Vector[ShareGrantInput]): Either[FileError, Vector[FileShareGrant]] =
     inputs.foldLeft[Either[FileError, Vector[FileShareGrant]]](Right(Vector.empty)) { (acc, input) =>

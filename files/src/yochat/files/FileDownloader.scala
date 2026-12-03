@@ -219,7 +219,7 @@ private[files] object FileDownloader:
                                              finishRecord(ctx, record, TransferOutcome.Failed, Some(error.code), 0L) *>
                                              mark(ctx, state, "failed", Some(error.code)).as(Left(error))
                                          case Right(_)    =>
-                                           verifyFile(temp, accepted) match
+                                           IO.blocking(verifyFile(temp, accepted)).flatMap {
                                              case Left(error) =>
                                                ctx.store.deleteTransferProgress(state.downloadId).map(_ => ()) *>
                                                  IO.blocking(Files.deleteIfExists(temp)).attempt.void *>
@@ -231,6 +231,7 @@ private[files] object FileDownloader:
                                                    finishRecord(ctx, record, TransferOutcome.Success, None, accepted.size).as(Right(()))
                                                  case left     => IO.pure(left)
                                                }
+                                           }
     yield outcome
 
   private def connectMirror(ctx: FileContext, state: DownloadState, accepted: Accepted): IO[Option[RequesterChannel]] =
