@@ -42,19 +42,19 @@ object GroupScaleE2E:
   private final case class RunFailure(verdict: String, failureClass: String, detail: String, exitCode: Int)
       extends RuntimeException(detail)
 
-  private final class RunRecord(val perf: Boolean, requestedObserve: Boolean):
+  private final class RunRecord(val perf: Boolean, val observing: Boolean):
     val host: String          = hostname()
     val baselineHost: String  = sys.env.getOrElse("YOCHAT_BASELINE_HOST", BaselineHost)
     val baseline: Boolean     = host == baselineHost
-    val observing: Boolean    = requestedObserve || !baseline
     val load1: Option[Double] = readLoad1()
     val ulimitN: Option[Long] = readUlimit()
     val preconditionsOk: Boolean =
-      observing || (load1.forall(_ < LoadCeiling) && ulimitN.forall(_ >= UlimitFloor))
+      load1.exists(_ < LoadCeiling) && ulimitN.exists(_ >= UlimitFloor)
     val fields: mutable.LinkedHashMap[String, Value] = mutable.LinkedHashMap.empty
     var verdict: String      = "INCOMPLETE"
     var failureClass: String = ""
     var queueFull: Long      = 0L
+    var diagnostics: Option[String] = None
 
     def put(key: String, value: Value): Unit = fields(key) = value
 
@@ -71,7 +71,7 @@ object GroupScaleE2E:
     val record  = new RunRecord(perf, observe)
     try
       val evidence = run(record)
-      record.verdict = if record.observing then "OBSERVED" else "PASS"
+      record.verdict = if record.perf && record.observing then "OBSERVED" else "PASS"
       val receipt = writeReceipt(record)
       val elapsed = (System.nanoTime() - started) / 1_000_000L
       println(s"$label ${record.verdict} duration_ms=$elapsed evidence=$evidence receipt=$receipt")
@@ -99,20 +99,30 @@ object GroupScaleE2E:
         System.exit(1)
 
   private def run(record: RunRecord): String =
-    record.put("body_bytes", ujson.Num(BodyBytes))
-    record.put("handshakes", ujson.Num(120))
+    val handshakeCount = schedule(Members).map(_.size).sum
+    record.put("handshakes", ujson.Num(handshakeCount))
     record.put("load1", record.load1.map(value => ujson.Num(value)).getOrElse(ujson.Null))
     record.put("ulimit_n", record.ulimitN.map(value => ujson.Num(value.toDouble)).getOrElse(ujson.Null))
     record.put("precondition_ok", ujson.Bool(record.preconditionsOk))
-    if record.perf && !record.preconditionsOk then
+    if !record.baseline && !record.observing then
+      throw RunFailure(
+        "INCOMPLETE",
+        "host_role",
+        s"host ${record.host} is not the baseline ${record.baselineHost}; pass --observe to record an observation",
+        3
+      )
+    if record.perf && record.baseline && !record.preconditionsOk then
       throw RunFailure(
         "INCOMPLETE",
         "precondition",
-        s"baseline precondition failed: load1=${record.load1.getOrElse(-1.0)} (<$LoadCeiling) ulimit_n=${record.ulimitN.getOrElse(-1L)} (>=$UlimitFloor)",
+        s"baseline precondition failed: load1=${record.load1.getOrElse(-1.0)} (<$LoadCeiling) " +
+          s"ulimit_n=${record.ulimitN.getOrElse(-1L)} (>=$UlimitFloor)",
         3
       )
 
-    withCluster { cluster =>
+    if record.perf then record.put("body_bytes", ujson.Num(BodyBytes))
+
+    withCluster(record) { cluster =>
       val a      = cluster.a
       val others = cluster.services.tail
       val handshakeMs = handshakeAll(cluster.services)
@@ -137,15 +147,18 @@ object GroupScaleE2E:
       cluster.services.foreach(service => awaitMemberCount(service, groupId, Members, Duration.ofSeconds(90)))
 
       val functionalBody = "group-scale-probe"
+      record.put("functional_body_bytes", ujson.Num(functionalBody.getBytes(StandardCharsets.UTF_8).length))
       val functional     = postGroupMessage(a, groupId, functionalBody)
       val functionalSeq  = functional("authorSeq").num.toLong
       record.put("functional_seq", ujson.Num(functionalSeq.toDouble))
       ensure(functional("sent").num.toInt == Members - 1, s"functional send sent=${functional("sent")}")
       ensure(functional("unreachable").arr.isEmpty, s"functional send unreachable=${functional("unreachable")}")
 
+      E2E.awaitTrue("functional copies delivered", Duration.ofSeconds(30), Duration.ofMillis(50)) {
+        deliveredCopies(a, groupId, aUser, functionalSeq) == Members - 1
+      }
       val functionalDelivered = deliveredCopies(a, groupId, aUser, functionalSeq)
       record.put("functional_delivered", ujson.Num(functionalDelivered.toDouble))
-      ensure(functionalDelivered == Members - 1, s"functional copies delivered=$functionalDelivered, expected ${Members - 1}")
 
       others.foreach { service =>
         awaitState(service, "functional message", Duration.ofSeconds(30)) { _ =>
@@ -165,7 +178,7 @@ object GroupScaleE2E:
       }
 
       if !record.perf then
-        s"members=$Members handshakes=120 group=$groupId functional=ok functional_delivered=$functionalDelivered"
+        s"members=$Members handshakes=$handshakeCount group=$groupId functional=ok functional_delivered=$functionalDelivered"
       else runMeasured(record, cluster, groupId, aUser, functionalSeq)
     }
 
@@ -194,16 +207,28 @@ object GroupScaleE2E:
         val startedAt = poller.begin()
         poller.start()
         sendBatches(record, a, groupId, (from to to).toVector.map(seq => body("m", seq)), Some(startedAt))
-        val waitMs   = if record.observing then SafetyMs else GateMs
+        val waitMs =
+          if record.observing then SafetyMs
+          else math.max(0L, GateMs - (System.nanoTime() - startedAt) / 1_000_000L)
         val finished = poller.await(waitMs)
         if !finished then
+          recordPollerPartial(record, poller)
           val verdict = if record.observing then "INCOMPLETE" else "FAIL"
           val failure = if record.observing then "safety" else "gate_exceeded"
-          throw RunFailure(verdict, failure, s"drain not finished within ${waitMs}ms", if record.observing then 3 else 1)
+          throw RunFailure(
+            verdict,
+            failure,
+            s"drain not finished within ${waitMs}ms",
+            if record.observing then 3 else 1
+          )
         poller.failure.foreach { case (failureClass, detail) =>
-          throw RunFailure(if failureClass == "duplicate" then "FAIL" else "INCOMPLETE", failureClass, detail, if failureClass == "duplicate" then 1 else 3)
+          val verdict = if failureClass == "duplicate" then "FAIL" else "INCOMPLETE"
+          val exit    = if failureClass == "duplicate" then 1 else 3
+          throw RunFailure(verdict, failureClass, detail, exit)
         }
-        val durationMs = poller.durationMs.getOrElse(throw RunFailure("INCOMPLETE", "store", "drain durations incomplete", 3))
+        val durationMs = poller.durationMs.getOrElse(
+          throw RunFailure("INCOMPLETE", "store", "drain durations incomplete", 3)
+        )
         val receivers  = poller.receiverDurations
         val rssAfter   = cluster.services.map(service => service.name -> service.rssKb).toMap
         val deltas = cluster.services.map { service =>
@@ -217,6 +242,12 @@ object GroupScaleE2E:
         val maxPair      = deltas.flatMap { case (name, delta) => delta.map(name -> _) }.maxByOption(_._2)
         val (frames, bytesP50, bytesMax) = ciphertextStats(a, groupId, authorHex, from, to)
         ensure(frames == Members - 1, s"frames per message=$frames, expected ${Members - 1}")
+        val (distinctSeqs, minSeq, maxSeq) = authorSeqStats(a, groupId, authorHex, from, to)
+        ensure(
+          distinctSeqs == Measured && minSeq == from && maxSeq == to,
+          s"author seq window distinct=$distinctSeqs min=$minSeq max=$maxSeq expected=[$from,$to]"
+        )
+        record.put("author_seq_distinct", ujson.Num(distinctSeqs.toDouble))
         record.put("duration_ms", ujson.Num(durationMs.toDouble))
         record.put("gate_ms", ujson.Num(GateMs.toDouble))
         record.put("receivers_ms", ujson.Arr(receivers.map(value => ujson.Num(value.toDouble))*))
@@ -240,6 +271,7 @@ object GroupScaleE2E:
         record.put("pending_outgoing_peak", ujson.Num(poller.pendingPeak.toDouble))
         record.put("pending_source", ujson.Str("db-rows-sample-200ms"))
         record.put("queue_full", ujson.Num(record.queueFull.toDouble))
+        record.put("queue_full_source", ujson.Str("not-exposed-by-group-api; fanout folds queue-full into unreachable"))
         record.put("relay", ujson.Str("in-process"))
         if !record.observing && durationMs >= GateMs then
           throw RunFailure("FAIL", "gate_exceeded", s"duration_ms=$durationMs exceeds gate $GateMs", 1)
@@ -249,25 +281,58 @@ object GroupScaleE2E:
       finally poller.close()
     finally counters.close()
 
+  private def recordPollerPartial(record: RunRecord, poller: DrainPoller): Unit =
+    val receivers = poller.receiverDurations
+    if receivers.exists(_ >= 0) then
+      record.put("receivers_ms", ujson.Arr(receivers.map(value => ujson.Num(value.toDouble))*))
+      record.put("receivers_names", ujson.Arr(receivers.indices.map(index => ujson.Str(('B' + index).toChar.toString))*))
+    poller.ackMs.foreach(value => record.put("ack_ms", ujson.Num(value.toDouble)))
+    record.put("pending_outgoing_peak", ujson.Num(poller.pendingPeak.toDouble))
+    record.put("pending_source", ujson.Str("db-rows-sample-200ms"))
+
+  private def authorSeqStats(a: ServiceProcess, groupId: String, authorHex: String, from: Long, to: Long): (Long, Long, Long) =
+    val connection = openRead(a.dataDir.resolve("data.db"))
+    try
+      val statement = connection.prepareStatement(
+        "SELECT COUNT(DISTINCT author_seq), COALESCE(MIN(author_seq), -1), COALESCE(MAX(author_seq), -1) " +
+          "FROM group_messages WHERE group_id = ? AND author_pub = ? AND direction = ? AND author_seq BETWEEN ? AND ?"
+      )
+      try
+        statement.setBytes(1, hexBytes(groupId))
+        statement.setBytes(2, hexBytes(authorHex))
+        statement.setInt(3, outboundDirection)
+        statement.setLong(4, from)
+        statement.setLong(5, to)
+        val result = statement.executeQuery()
+        try if result.next() then (result.getLong(1), result.getLong(2), result.getLong(3)) else (-1L, -1L, -1L)
+        finally result.close()
+      finally statement.close()
+    finally connection.close()
+
   private def sendBatches(record: RunRecord, a: ServiceProcess, groupId: String, bodies: Vector[String], gateStart: Option[Long]): Unit =
     bodies.grouped(InFlight).foreach { batch =>
       gateStart.foreach { started =>
         val elapsed = (System.nanoTime() - started) / 1_000_000L
-        if elapsed > GateMs then throw RunFailure("FAIL", "gate_exceeded", s"gate exceeded while sending (${elapsed}ms)", 1)
+        if !record.observing && elapsed > GateMs then
+          throw RunFailure("FAIL", "gate_exceeded", s"gate exceeded while sending (${elapsed}ms)", 1)
       }
       val futures = batch.map(body => http.postAsync(s"${a.base}/api/chat-groups/$groupId/messages", ujson.Obj("body" -> body)))
       try CompletableFuture.allOf(futures*).orTimeout(30, TimeUnit.SECONDS).join()
       catch
+        case error: java.util.concurrent.CompletionException
+            if Option(error.getCause).exists(_.isInstanceOf[java.net.http.HttpTimeoutException]) =>
+          throw RunFailure("FAIL", "request_timeout", s"a group POST exceeded its 10s client timeout", 1)
         case NonFatal(error) =>
           throw RunFailure("FAIL", "batch_timeout", s"batch did not finish in 30s: ${error.getClass.getSimpleName}", 1)
       futures.foreach { future =>
         val result = future.join()
         if result.status != 200 then
-          if result.body.contains("queue-full") then record.queueFull += 1
           throw RunFailure("FAIL", "non_200", s"group send returned ${result.status}: ${result.body}", 1)
         val json = result.json
+        if json("unreachable").arr.nonEmpty then
+          record.put("unreachable_count", ujson.Num(json("unreachable").arr.size.toDouble))
+          throw RunFailure("FAIL", "unreachable", s"unreachable=${json("unreachable")}", 1)
         if json("sent").num.toInt != Members - 1 then throw RunFailure("FAIL", "sent_mismatch", s"sent=${json("sent")}", 1)
-        if json("unreachable").arr.nonEmpty then throw RunFailure("FAIL", "unreachable", s"unreachable=${json("unreachable")}", 1)
       }
     }
 
@@ -391,7 +456,7 @@ object GroupScaleE2E:
     def diagnostics: String =
       services.map(service => s"${service.diagnostics}\n${service.logTail(60)}").mkString("\n\n")
 
-  private def withCluster[A](body: Cluster => A): A =
+  private def withCluster[A](record: RunRecord)(body: Cluster => A): A =
     val relay = new RelayHandle
     relay.start(0)
     val dirs = Vector.fill(Members)(Files.createTempDirectory("yochat-group-scale-"))
@@ -408,8 +473,12 @@ object GroupScaleE2E:
       services.foreach(_.awaitOnline(online = true, timeout = Duration.ofSeconds(30)))
       body(cluster)
     catch
-      case failure: RunFailure => throw failure
-      case NonFatal(error)     => throw new AssertionError(s"cluster failed: ${error.getMessage}\n${cluster.diagnostics}", error)
+      case failure: RunFailure =>
+        record.diagnostics = Some(cluster.diagnostics)
+        throw failure
+      case NonFatal(error) =>
+        record.diagnostics = Some(cluster.diagnostics)
+        throw new AssertionError(s"cluster failed: ${error.getMessage}", error)
     finally
       try Runtime.getRuntime.removeShutdownHook(hook)
       catch case NonFatal(_) => ()
@@ -463,7 +532,8 @@ object GroupScaleE2E:
     private val aConnection = openRead(a.dataDir.resolve("data.db"))
     private val deliveredStatement = aConnection.prepareStatement(
       "SELECT COUNT(*) FROM messages m JOIN group_messages g ON g.message_id = m.id " +
-        s"WHERE g.group_id = ? AND g.author_pub = ? AND g.direction = $outboundDirection AND g.author_seq BETWEEN ? AND ? AND m.state = $deliveredState"
+        s"WHERE g.group_id = ? AND g.author_pub = ? AND g.direction = $outboundDirection " +
+        s"AND g.author_seq BETWEEN ? AND ? AND m.state = $deliveredState"
     )
     deliveredStatement.setBytes(1, hexBytes(groupId))
     deliveredStatement.setBytes(2, hexBytes(authorHex))
@@ -581,7 +651,9 @@ object GroupScaleE2E:
     val name    = if record.perf then "group-perf" else "group-e2e"
     val logPath = directory.resolve(s"$name.log")
     val payload = ujson.Obj()
-    payload("command") = ujson.Str(if record.perf then "server.groupPerf" else "server.groupE2e")
+    payload("command") = ujson.Str(
+      if !record.perf then "server.groupE2e" else if record.observing then "server.groupObserve" else "server.groupPerf"
+    )
     payload("kind") = ujson.Str(if record.perf then "perf" else "functional")
     payload("head") = ujson.Str(git("rev-parse", "HEAD"))
     payload("dirty_files") = ujson.Num(gitStatusCount())
@@ -590,21 +662,29 @@ object GroupScaleE2E:
     payload("os") = ujson.Str(s"${System.getProperty("os.name")} ${System.getProperty("os.version")} ${System.getProperty("os.arch")}")
     payload("host") = ujson.Str(record.host)
     payload("baseline_host") = ujson.Str(record.baselineHost)
-    payload("host_role") = ujson.Str(if record.observing then "observation" else "baseline")
+    payload("host_role") = ujson.Str(if record.observing then "observation" else if record.baseline then "baseline" else "unexpected")
     payload("verdict_eligible") = ujson.Bool(record.perf && !record.observing)
     payload("verdict") = ujson.Str(record.verdict)
     payload("failure_class") = ujson.Str(record.failureClass)
     payload("log") = ujson.Str(logPath.toString)
     record.fields.foreach { case (key, value) => payload(key) = value }
     failureDetail.foreach(detail => payload("failure_message") = ujson.Str(detail))
+    record.diagnostics.foreach(_ => payload("diagnostics_in_log") = ujson.Bool(true))
     val jsonPath = directory.resolve(s"$name.json")
     Files.writeString(jsonPath, ujson.write(payload, indent = 2) + "\n", StandardCharsets.UTF_8)
+    val cpu = commandOutput(
+      "sh",
+      "-c",
+      "sysctl -n machdep.cpu.brand_string 2>/dev/null || grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2- | xargs"
+    ).getOrElse("unknown")
+    val role = if record.observing then "observation" else "baseline"
     val header =
-      s"started=${java.time.Instant.now} host=${record.host} role=${if record.observing then "observation" else "baseline"} " +
+      s"started=${java.time.Instant.now} host=${record.host} role=$role " +
         s"load1=${record.load1.getOrElse(-1.0)} ulimit_n=${record.ulimitN.getOrElse(-1L)} " +
-        s"uptime=${commandOutput("uptime")} " +
-        s"cpu=${commandOutput("sh", "-c", "sysctl -n machdep.cpu.brand_string 2>/dev/null || grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2- | xargs")}"
-    Files.writeString(logPath, header + "\n" + ujson.write(payload, indent = 2) + "\n", StandardCharsets.UTF_8)
+        s"uptime=${commandOutput("uptime").getOrElse("unknown")} cpu=$cpu"
+    val diagnostics = record.diagnostics.map(text => s"\n--- diagnostics ---\n$text").getOrElse("")
+    val logBody     = header + "\n" + ujson.write(payload, indent = 2) + "\n" + diagnostics
+    Files.writeString(logPath, logBody, StandardCharsets.UTF_8)
     jsonPath.toString
 
   private def receiptRoot: Path =
@@ -619,30 +699,27 @@ object GroupScaleE2E:
     try
       val output =
         if System.getProperty("os.name").toLowerCase.contains("mac") then commandOutput("sysctl", "-n", "vm.loadavg")
-        else Files.readString(Path.of("/proc/loadavg"))
-      """\d+\.\d+""".r.findFirstIn(output).flatMap(_.toDoubleOption)
+        else Some(Files.readString(Path.of("/proc/loadavg")))
+      output.flatMap(text => """\d+\.\d+""".r.findFirstIn(text).flatMap(_.toDoubleOption))
     catch case NonFatal(_) => None
 
   private def readUlimit(): Option[Long] =
-    try commandOutput("sh", "-c", "ulimit -n").toLongOption
-    catch case NonFatal(_) => None
+    commandOutput("sh", "-c", "ulimit -n").flatMap(_.toLongOption)
 
   private def gitStatusCount(): Int =
-    try commandOutput("git", "status", "--porcelain").linesIterator.count(_.nonEmpty)
-    catch case NonFatal(_) => -1
+    commandOutput("git", "status", "--porcelain").map(_.linesIterator.count(_.nonEmpty)).getOrElse(-1)
 
   private def git(args: String*): String =
-    try commandOutput(("git" +: args)*)
-    catch case NonFatal(_) => "unknown"
+    commandOutput(("git" +: args)*).getOrElse("unknown")
 
-  private def commandOutput(command: String*): String =
+  private def commandOutput(command: String*): Option[String] =
     val process = new ProcessBuilder(command*).redirectErrorStream(true).start()
     try
       val finished = process.waitFor(5, TimeUnit.SECONDS)
       if !finished then
         process.destroyForcibly()
-        ""
-      else new String(process.getInputStream.readAllBytes(), StandardCharsets.UTF_8).trim
+        None
+      else Some(new String(process.getInputStream.readAllBytes(), StandardCharsets.UTF_8).trim)
     finally process.getInputStream.close()
 
   private def ensure(value: Boolean, message: => String): Unit =

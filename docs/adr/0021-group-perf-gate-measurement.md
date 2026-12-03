@@ -15,7 +15,7 @@ Plan 0018 的实现评审留下唯一未关闭项 P4：design 与 ADR-0019 定�
 ### 1. 判据主机：m1 唯一，z1 仅观测
 
 - **m1**（Mac Studio，Apple M4 Max，16 核，128 GiB，macOS）是唯一 `host_role=baseline` 的判据主机；门的 PASS/FAIL 只由 m1 的回执判定。baseline 由回执里的 `host` 与 `YOCHAT_BASELINE_HOST`（默认 `m1.local`）相等判定，不由命令行自评。
-- **z1**（fleet 中的公司 NixOS 主机，2×Xeon Silver 4114，20C/40T，251 GiB）只做 Linux 交叉观测：`--observe` 运行，或非 baseline 主机自动进入观测；记录数值但不判 120s 阈值，回执 `host_role=observation`、`verdict_eligible=false`、`verdict=OBSERVED`。z1 与仓内已记录的 w7 是两台不同机器；其硬件以首份 `uname -a`/`lscpu` 回执为准。
+- **z1**（fleet 中的公司 NixOS 主机，2×Xeon Silver 4114，20C/40T，251 GiB）只做 Linux 交叉观测：显式 `--observe` 运行（`server.groupObserve`）；记录数值但不判 120s 阈值，回执 `host_role=observation`、`verdict_eligible=false`、`verdict=OBSERVED`。非 baseline 主机不带 `--observe` 运行 → `INCOMPLETE/host_role`（exit 3），不静默跳过判定。z1 与仓内已记录的 w7 是两台不同机器；其硬件以首份 `uname -a`/`lscpu` 回执为准。
 - 本门是**新门**，没有既有阈值被改变，因此建立 m1-only 不触发「换阈值需 ADR」的分档程序（`TODO.md` 平台项针对的是给既有硬门加机器分档）。此后若要更换判据主机或给门加机器分档，必须另立 ADR 并由人签字，判据包含分档依据、复算方式与一次隔离重跑。
 - m1 是开发工作站。正式回执要求：运行前 `uptime` 1 分钟负载 <8，且本批无并发门禁运行；否则该次运行记 `verdict=INCOMPLETE` 并重跑。数值写入回执，不用于事后挑好的那次。m1 的 `ulimit -n` 默认 soft 256，官方运行前设为 8192（16 个 JVM 的 HTTP 与 SQLite 连接会超默认值）。
 
@@ -33,7 +33,7 @@ Plan 0018 的实现评审留下唯一未关闭项 P4：design 与 ADR-0019 定�
 - 轮询：25ms 间隔，直读 SQLite；每名收件人与 A 各开一个只读连接（`busy_timeout=5s`），复用，不按查询开连接。warmup 排空后逐收件人拍计数基线。
 - 超门：达到 120s 仍未完成即判 FAIL 并停止发送，不空等安全网。单请求 10s 是测试 `Http` 客户端的硬限（`E2ESupport.requestBuilder`）；30s 是每批 `orTimeout`。两者与「收件人缺行」在回执与失败文案中分别记录。
 - 判决规则：**单次运行即判决**。首个回执另跑 3 次独立运行，记录 min/median/max，median 作为基线数字；3 次只用于建立基线，不参与单次判定。红门隔离重跑一次：两次最慢收件人相同且 `duration_ms` 相差 ≤10% → 判本提交缺陷；否则记负载型 flake，保留两份回执，P4 不因此关闭。
-- 失败分类：缺行、作者序号重复、任一 POST 非 200（含 `queue-full` 与批级 `orTimeout`）、`unreachable` 非空、`sent≠15` → FAIL，回执记 `failure_class`。整体 300s 安全网超时、poller 存储错误、握手 setup 超时、判据机前置条件不满足 → `verdict=INCOMPLETE`（不当作反例，也不当作通过）。所有结局都写回执，失败也写。
+- 失败分类：缺行、作者序号重复（A 侧序号区间不完整或重复）、任一 POST 非 200、`unreachable` 非空、`sent≠15`、单请求超时、批级超时 → FAIL，回执记 `failure_class`。warmup/观测排空 300s 超时、poller 存储错误、握手 setup 超时、判据机前置条件不满足、非 baseline 且未 `--observe` → `verdict=INCOMPLETE`（不当作反例，也不当作通过）。所有结局都写回执；失败回执先写已观测到的部分量（逐收件人进度、pending 峰值），并在 `.log` 附 16 份进程日志尾部。
 
 ### 4. RSS 与密文体积
 
@@ -47,7 +47,7 @@ Plan 0018 的实现评审留下唯一未关闭项 P4：design 与 ADR-0019 定�
 
 `command`、`kind`（functional|perf）、`head`、`dirty_files`、`java`、`scala`、`host`、`host_role`、`verdict_eligible`、`verdict`（PASS|FAIL|INCOMPLETE|OBSERVED）、`failure_class`、`log`、`body_bytes`、`members`、`handshakes`、`messages`、`warmup`、`in_flight`、`author_seq_from`、`author_seq_to`、`duration_ms`、`receivers_ms`（15 个值 + 名称顺序）、`receivers_max_ms`、`receivers_median_ms`、`ack_ms`（A 的 Delivered 分量）、`rss_delta_mb`（逐进程 + median/max）、`frames_per_message`、`ciphertext_bytes_p50`、`pending_outgoing_peak`（DB 行数，采样间隔 200ms）、`queue_full`。另写同名 `.log`，开头记录 `uptime`、1 分钟负载、`ulimit -n`、主机型号与 JDK；失败时也写，并附 16 份进程日志尾部。
 
-功能回执（`group-e2e`）`kind=functional`、`verdict_eligible=false`，并记 `functional_delivered`（该 `authorSeq` 的 15 份副本全部 Delivered 的计数）。
+功能回执（`group-e2e`）`kind=functional`、`verdict_eligible=false`，并记 `functional_body_bytes` 与 `functional_delivered`（该 `authorSeq` 的 15 份副本全部 Delivered 的计数，等 ACK 且有 30s 期限）。
 
 ### 6. 门禁入口
 

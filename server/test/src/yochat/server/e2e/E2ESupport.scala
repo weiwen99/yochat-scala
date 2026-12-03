@@ -394,9 +394,14 @@ final class ServiceProcess(
     else
       try
         val process = new ProcessBuilder("ps", "-o", "rss=", "-p", current.toString).redirectErrorStream(true).start()
-        val output  = new String(process.getInputStream.readAllBytes(), StandardCharsets.UTF_8).trim
-        process.waitFor()
-        if process.exitValue() == 0 && output.nonEmpty then output.linesIterator.next().trim.toLong else -1L
+        try
+          if !process.waitFor(5, TimeUnit.SECONDS) then
+            process.destroyForcibly()
+            -1L
+          else
+            val output = new String(process.getInputStream.readAllBytes(), StandardCharsets.UTF_8).trim
+            if process.exitValue() == 0 && output.nonEmpty then output.linesIterator.next().trim.toLong else -1L
+        finally process.getInputStream.close()
       catch case NonFatal(_) => -1L
 
   def logText: String =
