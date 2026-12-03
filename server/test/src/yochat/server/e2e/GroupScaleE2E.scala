@@ -209,12 +209,12 @@ object GroupScaleE2E:
         val deltas = cluster.services.map { service =>
           val before = rssBefore.getOrElse(service.name, -1L)
           val after  = rssAfter.getOrElse(service.name, -1L)
-          service.name -> (if before > 0 && after > 0 then after - before else -1L)
+          service.name -> (if before > 0 && after > 0 then Some(after - before) else None)
         }
-        val validDeltas  = deltas.map(_._2).filter(_ >= 0).sorted
+        val validDeltas  = deltas.flatMap(_._2)
         val rssAvailable = validDeltas.size == Members
         val medianMb     = if rssAvailable then median(validDeltas) / 1024.0 else Double.NaN
-        val maxPair      = deltas.filter(_._2 >= 0).maxByOption(_._2)
+        val maxPair      = deltas.flatMap { case (name, delta) => delta.map(name -> _) }.maxByOption(_._2)
         val (frames, bytesP50, bytesMax) = ciphertextStats(a, groupId, authorHex, from, to)
         ensure(frames == Members - 1, s"frames per message=$frames, expected ${Members - 1}")
         record.put("duration_ms", ujson.Num(durationMs.toDouble))
@@ -227,7 +227,7 @@ object GroupScaleE2E:
         record.put(
           "rss_delta_mb",
           ujson.Arr(deltas.map { case (name, delta) =>
-            ujson.Obj("process" -> name, "delta_mb" -> (if delta >= 0 then ujson.Num(delta / 1024.0) else ujson.Null))
+            ujson.Obj("process" -> name, "delta_mb" -> delta.map(value => ujson.Num(value / 1024.0)).getOrElse(ujson.Null))
           }*)
         )
         record.put("rss_available", ujson.Bool(rssAvailable))
