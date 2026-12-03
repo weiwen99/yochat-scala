@@ -18,3 +18,8 @@ trait GroupGateway:
   def setBlock(groupId: ByteVector, userPub: Ed25519Public, blocked: Boolean): IO[Unit]
 
   def setGlobalGroupBlock(userPub: Ed25519Public, blocked: Boolean): IO[Unit]
+
+  /** Outbound message ids for one group that still have retries or timers attached. */
+  def outgoingForGroup(groupId: ByteVector): IO[Vector[Long]]
+
+  def cancelOutgoing(messageId: Long): IO[Unit]

@@ -43,8 +43,8 @@ Status: S6-A/B/C implemented (2026-12-03); implementation review rounds 1–2 cl
 7. **Blocking updates live state.** `GroupService.block/unblock` persists and sends `AppEvent.SetGroupBlock` so the running runtime stops storing messages immediately, not only after restart.
 8. **Error code spelling.** `group:ops-full` (design wrote `group-ops-full`), matching the other `group:` codes.
 9. **`GroupGateway` instead of a direct `AppRuntime` dependency.** Lets `GroupServiceSpec` cover validation and gates without a relay.
-10. **Gap floor is `baseline+1`, not `max(baseline+1, minSeen)`.** Implementation review P8: `minSeen` masked the loss of the first message after joining. A baseline is used when one exists; `minSeen` only covers authors who appeared after this member joined, where no baseline can exist. ADR-0019 §4 amended.
-11. **`Renamed` events stay.** Design §10 lists a rename event row; ADR-0019 said renames produce no system message. The later frozen design governs; ADR-0019's note amended.
+10. **Gap floor is `baseline+1`, not `max(baseline+1, minSeen)`.** Implementation review P8: `minSeen` masked the loss of the first message after joining. A baseline is used when one exists; `minSeen` only covers authors who appeared after this member joined, where no baseline can exist. ADR-0020 records the correction.
+11. **`Renamed` events stay.** Design §10 lists a rename event row; ADR-0019 said renames produce no system message. The later frozen design governs; ADR-0020 records the correction.
 12. **The group callback carries `(GroupEnvelope, ByteVector)`.** Removes the fabricated `BufferedMessage` the executor built only to satisfy the callback; `GroupService` only needs the envelope and body.
 13. **Schema v10 adds `group_global_blocks`.** The group-scoped "global" block is a separate set from S4 `blocked_peers` (ADR-0020); a v9 database migrates by creating one table.
 14. **`GroupInviteState.Failed`.** An accept whose `add` folds out (for example a full group) is recorded as failed, not as the invitee's rejection.
@@ -77,10 +77,14 @@ Smell 处置：`GroupPanel` 改名按钮重复 → 提取 `renameGroup()`；`App
 | P4 | 无 `groupPerf`，无 16 人 1,000 条回执 | design「性能门」16 人 <120s 硬门；ADR-0019 §10 | 群扇出成本没有实测门 | **未关闭，升级人工**：16 人 E2E 需要 16 个 JVM、约 120 次两两握手；本机与当前测试基建无法在不新增专用 harness 的前提下给出可信数字。估算 2–3 人日 + 专用主机；不以估算或小规模样本冒充硬门 | 2–3 人日（未做） |
 | P5 | 无「删除本群历史」动作 | design §9；REQ 群历史删除语义 | 群消息只能随实例删除；一对一删除接口明确排除群行 | 已修：`GroupRepository.deleteHistory`（删 `messages`/`group_messages`，保留 `group_received`、ops、watermarks、clock）+ 删除前取消该群未完成 outbound（等待有界清空，避免迟 ACK 写冲突）+ `DELETE /api/chat-groups/<id>/messages` + UI「删除本群历史」；S6E2E `history=ok` 且 ops 数不变 | 0.75 人日 |
 | P6 | `handleSnapshot` 接受发送者自己的 `leave` | design §5 成员前置 | 与冻结文本不完全一致 | 驳回：`impl.md` 偏差 5 已记录；不接受则「自己退出」的快照永远被丢弃，退出无法收敛。保留并在此复述关闭理由 | 0 |
-| P7 | `Renamed` 事件存在，而 ADR-0019「群名修改不产生系统消息」 | ADR-0019「已知约束」 vs design §10「系统事件行显示…改名」 | 同一计划两份文档冲突 | 已解决：以后冻结的 design §10 为准，保留 `Renamed` 事件；ADR-0019 增加修订说明 | 10 分钟 |
-| P8 | `GroupService.scala:750` `max(baseline+1, minSeen)` | design §8；ADR-0019 §4；REQ_NEQR8 验收 | 加入后首条消息丢失时 `minSeen` 抬高下限，缺口被掩盖 | 已修：有基线时下限 `baseline+1`；无基线（作者在我加入后才出现）才用 `minSeen`。ADR-0019 §4 修订；S6E2E 缺口/重发仍 PASS | 0.25 人日 |
+| P7 | `Renamed` 事件存在，而 ADR-0019「群名修改不产生系统消息」 | ADR-0019「已知约束」 vs design §10「系统事件行显示…改名」 | 同一计划两份文档冲突 | 已解决：以后冻结的 design §10 为准，保留 `Renamed` 事件；由 ADR-0020 记录修订 | 10 分钟 |
+| P8 | `GroupService.scala:750` `max(baseline+1, minSeen)` | design §8；ADR-0019 §4；REQ_NEQR8 验收 | 加入后首条消息丢失时 `minSeen` 抬高下限，缺口被掩盖 | 已修：有基线时下限 `baseline+1`；无基线（作者在我加入后才出现）才用 `minSeen`。ADR-0020 记录修订；S6E2E 缺口/重发仍 PASS | 0.25 人日 |
 | P9 | `GroupOps.fold` 不检查 `op.groupId`；`GroupRepository.syncOps` 按 `state.id` 落库 | ADR-0018 §2.8「`groupId` 不匹配在折叠时忽略」 | 恶意快照可把别群 op 写进本群并改写快照 | 已修：`FoldAcc` 忽略异组 op 并记入 `ignored`；`syncOps` 过滤 `op.groupId == groupId`；`GroupControl.validateControl` 要求 op 全属 control 的 group；三条负向测试 | 0.5 人日 |
 | P10 | `GroupService.dedupe` 取任意副本状态 | ADR-0019 §7「任一已送达即已发送，全部失败才显示失败」 | 多副本状态显示可能错误（失败/已发送） | 已修：`aggregateState` 按 Delivered > Sent > Pending > 全 Failed 聚合；E2E 展示路径继续通过 | 0.25 人日 |
+
+### Round 1 复审
+
+修复后只复审 `fix/plan-0018-s6-review` 相对 `main` 的 diff 与未关闭项：Standards 关闭 S1–S5，S6 维持驳回；Spec 关闭 P1/P2/P3/P5/P8/P9/P10，P6/P7 以记录结案，P4 升级人工。
 
 ### Round 2（复审修复 diff）
 
@@ -94,9 +98,24 @@ Smell 处置：`GroupPanel` 改名按钮重复 → 提取 `renameGroup()`；`App
 | SP2-2 | `deleteHistory` 直接删 `Pending`/`Sent` 行 | ADR-0019 §9；S4 删除流程 | 迟到 ACK/重试对已删行写 0 行 → `WriteConflict` → `runtime-fatal` | 已修：删除前经 runtime 取消该群 outbound 并有界等待清空（40×50ms）；超时返回 `group:outgoing-busy` 不删 | 0.5 人日 |
 | SP2-3 | `deleteHistory` 删 `group_received` | design §9「保留逻辑键，防止重发被重新显示」 | 重发帧会重新落盘 | 已修：保留 `group_received` | 0.1 人日 |
 | SP2-4 | 无设备列表时 `conversations.headOption` | design §4.3；ADR-0019 §3 | 多条会话时可能发给次设备 | 已修：只接受恰好一条无歧义会话，否则视为不可达 | 0.1 人日 |
-| SP2-5 | 折叠忽略的接受标为 `Rejected` | design §6；邀请语义 | 把「群满」误报为「对方拒绝」，且无法重试 | 已修：`GroupInviteState.Failed` 独立状态；UI 显示失败而非拒绝 | 0.25 人日 |
+| SP2-5 | 折叠忽略的接受标为 `Rejected` | design §6；邀请语义 | 把「群满」误报为「对方拒绝」，且无法重试 | 已修：`GroupInviteState.Failed` 独立状态，供诊断与后续 outgoing-invite 界面使用；当前界面只列 incoming 待处理邀请，尚不展示该状态（见已知限制） | 0.25 人日 |
 
 Round 2 结论：无新增 P1；SP2-1 的全局拉黑语义按 ADR-0020 收口。剩余唯一未关闭项是 P4（16 人性能门），升级人工。
+
+### Round 3（复审 round-2 修复）
+
+对象：`639aa43...` 上的 round-2 修复。新增发现与处置：
+
+| # | 发现（位置） | 规则/来源 | 问题与影响 | 处置与关闭证据 | 代价 |
+| --- | --- | --- | --- | --- | --- |
+| SR3-1 | `impl.md` 多处仍写「ADR 已修订」，并把 round-1 复审段替换掉 | `plan-docs.md`「impl.md append-only」；SR2-2 的关闭证据 | 记录自相矛盾，历史被覆盖 | 已修：恢复 Round 1 复审段；偏差 10/11 与 P7/P8 改指 ADR-0020 | 0.1 人日 |
+| SR3-2 | `GroupInviteState.Failed` 无任何接口展示 | design §6；SP2-5 的「UI 显示」证据 | 状态只写不读，关闭证据不实 | 已修记录：保留状态用于诊断，界面暂无 outgoing 邀请视图；`impl.md` 已知限制写明，SP2-5 证据改为「状态区分」 | 0.1 人日 |
+| SR3-3 | `AppStateRestore` 的 `blocks.getOrElse(Map.empty)` | engineering.md 读取失败不得变空 | 群拉黑集合读失败被当作「没有拉黑」 | 已修：四元组匹配，`groupBlocks` 失败即恢复失败 | 0.1 人日 |
+| SP3-1 | 全局拉黑写入后无接口/界面可查或解除 | ADR-0020 后果；design §10「解除拉黑」 | 拉黑不可见、不可逆，且与一对一拉黑无法区分 | 已修：`groupJson` 输出 `blocked`/`globalBlocked`，UI 成员行显示已拉黑并提供「解除本群/全局拉黑」；S6E2E 断言拉黑与解除后视图 | 0.5 人日 |
+| SP3-2 | 删除历史先取消 outbound、后校验成员 | design §6 权限先校验；S4 删除流程 | 非成员或超时也会取消消息，队列停摆且无错误 | 已修：取消与等待移入 `GroupService.deleteHistory`，成员校验在前；新增 outgoing-busy 用例 | 0.25 人日 |
+| SP3-3 | 保留 `group_received` 但 `message_id` 对应行已删 | design §9「保留逻辑键」 | 重发帧被跳过，但引用该 id 的 quote 可能悬空 | 记录为已知限制：S6 群聊不走 quote；不为此恢复删行 | 0 |
+
+Round 3 结论：P1=0；新增发现 6 条（2 P2、4 P3），均已修复或记录，发现数相对 Round 2 下降。停止评审，剩余 P4 升级人工。
 
 ## Receipts
 
@@ -106,8 +125,8 @@ Round 2 结论：无新增 P1；SP2-1 的全局拉黑语义按 ADR-0020 收口�
 | Store | `./mill store.test` | PASS except `ThroughputSpec` under the parallel suite (19.7 s); isolated PASS at 4.4–6.7 s. `GroupStoreSpec` 5/5. Same environment-bound failure as baseline `0e6abe7` (5.8/8.0 s) |
 | Transport | `./mill transport.test` | PASS 198/198 |
 | Files | `./mill files.test` | PASS 304/304 |
-| Server | `./mill server.test` | PASS 452/452; `GroupServiceSpec` 13/13 (validation, roles, dissolve, op cap, per-group and global block, resend, device rule, full-group accept) |
-| S6 E2E | `./mill server.s6e2e` | PASS 24 s: `members=3 preJoinHidden=ok block=ok globalBlock=ok resent=1 removal=ok dissolve=ok history=ok leave=ok handshakes=3` |
+| Server | `./mill server.test` | PASS 452/452; `GroupServiceSpec` 14/14 (validation, roles, dissolve, op cap, per-group and global block, resend, device rule, full-group accept) |
+| S6 E2E | `./mill server.s6e2e` | PASS 25 s: `members=3 preJoinHidden=ok block=ok globalBlock=ok resent=1 removal=ok dissolve=ok history=ok leave=ok handshakes=3` |
 | UI | `./mill ui.fastLinkJS` + `node --check shell/main.js` | PASS |
 | Formatting | `./mill <module>.checkFormat` (core, store, transport, files, server, ui) | PASS |
 | Scalafix | `./mill <module>.fix --check` (core, store, server, ui) | PASS |
@@ -118,6 +137,9 @@ Round 2 结论：无新增 P1；SP2-1 的全局拉黑语义按 ADR-0020 收口�
 ## Known limits
 
 - A group-global block does not stop the member's 1:1 messages or control messages; complete blocking is the S4 contact block. This split is deliberate (ADR-0020) so membership control can still converge.
+- `GroupInviteState.Failed` is stored but no endpoint lists outgoing invites, so the inviter does not see it yet; it exists for diagnostics and a later outgoing-invite view.
+- History deletion cancels pending outbound first and waits up to 2 s; a send that is enqueued in the last instant before the row delete can still fail once. The window is bounded and does not loop.
+- After history deletion, `group_received` keeps logical keys whose `message_id` no longer exists; a re-delivered duplicate is skipped, but a quote recorded against that id would be dangling. Duplicate quotes for deleted history are not expected in S6.
 - **16-member performance gate is not implemented.** No `groupPerf` harness and no measured 16-member 1,000-message receipt; this is the one open review finding, escalated to the owner (2–3 engineer-days for a 16-process/120-handshake harness on a dedicated host). Do not present smaller samples as the gate.
 - Group messages are not indexed by the 1:1 search endpoint; a group-aware search is not in S6.
 - Invites expire after 7 days; an expired invite is marked on the accepting side but no timer prunes them in the background.

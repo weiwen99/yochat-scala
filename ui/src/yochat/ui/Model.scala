@@ -60,7 +60,9 @@ final case class ChatGroup(
   memberCount: Int,
   dissolved: Boolean,
   lastMessageAt: Long,
-  members: Vector[ChatGroupMember]
+  members: Vector[ChatGroupMember],
+  blocked: Vector[String] = Vector.empty,
+  globalBlocked: Vector[String] = Vector.empty
 )
 
 final case class GroupChatMessage(
@@ -312,8 +314,13 @@ object Json:
         string(item, "userPub").map(user =>
           ChatGroupMember(user, string(item, "role").getOrElse("member"), string(item, "displayName").getOrElse(user.take(8)))
         )
-      }
+      },
+      blocked = stringArray(value, "blocked"),
+      globalBlocked = stringArray(value, "globalBlocked")
     )
+
+  private def stringArray(value: Value, name: String): Vector[String] =
+    array(value, name).collect { case ujson.Str(text) => text }
 
   private def parseGroupMessage(value: Value): Option[GroupChatMessage] =
     for

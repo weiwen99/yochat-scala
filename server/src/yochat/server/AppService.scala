@@ -465,28 +465,7 @@ final class AppService private (
       case _            => Left(ServiceError.BadRequest("group:bad-scope"))
 
   def deleteChatGroupHistory(groupId: ByteVector): IO[Either[ServiceError, Value]] =
-    withUnlockedEither { running =>
-      running.groups match
-        case None         => IO.pure(Left(ServiceError.BadRequest("group-face-unavailable")))
-        case Some(groups) =>
-          for
-            outgoing <- running.runtime.groupOutgoing(groupId)
-            _        <- outgoing.foldLeft(IO.unit) { (acc, id) =>
-                          acc *> running.runtime.submit(AppEvent.DeleteOutgoing(id)).void
-                        }
-            clear    <- awaitGroupOutgoing(running, groupId, attempts = 40)
-            result   <- if clear then groups.deleteHistory(groupId).map(_.map(_ => ujson.Obj("deleted" -> true)))
-                        else IO.pure(Left(ServiceError.StoreFailed("group:outgoing-busy")))
-          yield result
-    }
-
-  /** History deletion removes rows that pending retries and late ACKs still refer to; wait briefly for the runtime to cancel them. */
-  private def awaitGroupOutgoing(running: Running, groupId: ByteVector, attempts: Int): IO[Boolean] =
-    running.runtime.groupOutgoing(groupId).flatMap {
-      case ids if ids.isEmpty => IO.pure(true)
-      case _ if attempts <= 0 => IO.pure(false)
-      case _                  => IO.sleep(50.millis) *> awaitGroupOutgoing(running, groupId, attempts - 1)
-    }
+    withChatGroup(_.deleteHistory(groupId).map(_.map(_ => ujson.Obj("deleted" -> true))))
 
   def requestChatGroupResend(
     groupId: ByteVector,
@@ -1483,6 +1462,12 @@ final class AppService private (
 
             def setGlobalGroupBlock(userPub: yochat.core.Ed25519Public, blocked: Boolean): IO[Unit] =
               runtime.setGlobalGroupBlock(userPub, blocked)
+
+            def outgoingForGroup(groupId: ByteVector): IO[Vector[Long]] =
+              runtime.groupOutgoing(groupId)
+
+            def cancelOutgoing(messageId: Long): IO[Unit] =
+              runtime.cancelOutgoing(messageId)
           GroupService.create(store, gateway, identity, clock, IO.delay(hub.publish("state"))).map(Some(_))
 
   private def startFileService(

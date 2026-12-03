@@ -85,10 +85,14 @@ object GroupPanel:
       div(
         cls := "group-member-chips",
         group.members.map { member =>
+          val mark   =
+            if group.globalBlocked.contains(member.userPub) then "（全局拉黑）"
+            else if group.blocked.contains(member.userPub) then "（本群拉黑）"
+            else ""
           span(
             cls   := "group-chip",
             title := s"${member.role}",
-            s"${member.displayName}${roleSuffix(member.role)}"
+            s"${member.displayName}${roleSuffix(member.role)}$mark"
           )
         }
       ),
@@ -155,6 +159,8 @@ object GroupPanel:
         div(
           cls := "group-member-manage",
           group.members.filter(_.role != "owner").map { member =>
+            val blocked       = group.blocked.contains(member.userPub)
+            val globalBlocked = group.globalBlocked.contains(member.userPub)
             span(
               cls := "group-manage-row",
               span(member.displayName),
@@ -181,30 +187,57 @@ object GroupPanel:
                 ),
                 "移出"
               ),
-              button(
-                cls := "link-button small",
-                tpe := "button",
-                onClick --> (_ =>
-                  if dom.window.confirm(s"在本群拉黑 ${member.displayName}？其消息仍会到达本机，但不会落盘或显示，也不会有任何信号。") then
-                    api.blockChatGroupMember(group.id, member.userPub).onComplete {
-                      case Success(_)    => ui.notify("已在本群拉黑")
+              if globalBlocked then
+                button(
+                  cls := "link-button small",
+                  tpe := "button",
+                  onClick --> (_ =>
+                    api.unblockChatGroupMember(group.id, member.userPub, scope = "global").onComplete {
+                      case Success(_)    => ui.notify("已解除全局拉黑；拉黑期间的消息不会自动补齐")
                       case Failure(fail) => ui.failure(api.describeError(fail))
                     }
-                ),
-                "本群拉黑"
-              ),
-              button(
-                cls := "link-button small",
-                tpe := "button",
-                onClick --> (_ =>
-                  if dom.window.confirm(s"全局拉黑 ${member.displayName}？其消息在所有共同群都不再落盘、不显示；不影响其他联系人。") then
-                    api.blockChatGroupMember(group.id, member.userPub, scope = "global").onComplete {
-                      case Success(_)    => ui.notify("已全局拉黑")
+                  ),
+                  "解除全局拉黑"
+                )
+              else if blocked then
+                button(
+                  cls := "link-button small",
+                  tpe := "button",
+                  onClick --> (_ =>
+                    api.unblockChatGroupMember(group.id, member.userPub).onComplete {
+                      case Success(_)    => ui.notify("已解除本群拉黑；拉黑期间的消息不会自动补齐")
                       case Failure(fail) => ui.failure(api.describeError(fail))
                     }
-                ),
-                "全局拉黑"
-              )
+                  ),
+                  "解除本群拉黑"
+                )
+              else
+                span(
+                  button(
+                    cls := "link-button small",
+                    tpe := "button",
+                    onClick --> (_ =>
+                      if dom.window.confirm(s"在本群拉黑 ${member.displayName}？其消息仍会到达本机，但不会落盘或显示，也不会有任何信号。") then
+                        api.blockChatGroupMember(group.id, member.userPub).onComplete {
+                          case Success(_)    => ui.notify("已在本群拉黑")
+                          case Failure(fail) => ui.failure(api.describeError(fail))
+                        }
+                    ),
+                    "本群拉黑"
+                  ),
+                  button(
+                    cls := "link-button small",
+                    tpe := "button",
+                    onClick --> (_ =>
+                      if dom.window.confirm(s"全局拉黑 ${member.displayName}？其消息在所有共同群都不再落盘、不显示；不影响一对一聊天，也不影响其他联系人。") then
+                        api.blockChatGroupMember(group.id, member.userPub, scope = "global").onComplete {
+                          case Success(_)    => ui.notify("已全局拉黑共同群；如需同时阻断一对一，请在联系人页拉黑")
+                          case Failure(fail) => ui.failure(api.describeError(fail))
+                        }
+                    ),
+                    "全局拉黑"
+                  )
+                )
             )
           }
         )

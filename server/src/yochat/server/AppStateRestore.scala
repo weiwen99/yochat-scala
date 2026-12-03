@@ -29,12 +29,13 @@ object AppStateRestore:
       snapshot <- store.snapshot
       blocks   <- store.groupBlocks
       blocked  <- store.groupGlobalBlocks
-      result   <- (lock, snapshot, blocked) match
-                    case (Left(error), _, _)                             => IO.pure(Left(error))
-                    case (_, Left(error), _)                             => IO.pure(Left(error))
-                    case (_, _, Left(error))                             => IO.pure(Left(error))
-                    case (Right(generation), Right(values), Right(rows)) =>
-                      fromSnapshot(store, generation, values, blocks.getOrElse(Map.empty), rows) match
+      result   <- (lock, snapshot, blocks, blocked) match
+                    case (Left(error), _, _, _)                                              => IO.pure(Left(error))
+                    case (_, Left(error), _, _)                                              => IO.pure(Left(error))
+                    case (_, _, Left(error), _)                                              => IO.pure(Left(error))
+                    case (_, _, _, Left(error))                                              => IO.pure(Left(error))
+                    case (Right(generation), Right(values), Right(groupBlocks), Right(rows)) =>
+                      fromSnapshot(store, generation, values, groupBlocks, rows) match
                         case Left(error)  => IO.pure(Left(error))
                         case Right(state) =>
                           ordersFrom(store, values).flatMap {

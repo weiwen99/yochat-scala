@@ -89,6 +89,9 @@ final class AppRuntime private (
         _.outgoing.values.filter(message => message.group.exists(_.groupId == groupId)).map(_.id).toVector
       )
 
+  def cancelOutgoing(messageId: Long): IO[Unit] =
+    ensureReady *> queue.offer(RuntimeCommand.App(AppEvent.DeleteOutgoing(messageId))).void
+
   /** Peer devices this runtime has a conversation with, so group fanout can pick the member's primary device. */
   def conversationsFor(userPub: Ed25519Public): IO[Vector[(Ed25519Public, ByteVector)]] =
     AppRuntime.readRef(stateRef).map {

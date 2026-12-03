@@ -3,6 +3,8 @@ package yochat.server
 import java.security.SecureRandom
 import java.time.Clock
 
+import scala.concurrent.duration.*
+
 import cats.effect.IO
 import scodec.bits.ByteVector
 import ujson.Value
@@ -603,7 +605,13 @@ final class GroupService private (
                                       )
                                     Right(
                                       ujson.Obj(
-                                        "group"    -> groupJson(record, state, names),
+                                        "group"    -> groupJson(
+                                          record,
+                                          state,
+                                          names,
+                                          blocks.getOrElse(groupId, Set.empty),
+                                          global
+                                        ),
                                         "messages" -> ujson.Arr(chat.map(row => messageJson(row, names))*),
                                         "events"   -> ujson.Arr(GroupOps.events(record.ops).map(eventJson)*),
                                         "gaps"     -> ujson.Arr(gaps.map(gapJson)*)
@@ -613,16 +621,34 @@ final class GroupService private (
           yield rendered
     }
 
-  /** Deletes this machine's copy of the group's messages. Ops, watermarks and the author clock stay, so sequences cannot rewind. */
+  /** Deletes this machine's copy of the group's messages. Ops, watermarks and the author clock stay, so sequences cannot rewind. Membership is
+    * checked before anything is cancelled; pending outbound messages are cancelled and the runtime is given a bounded window to drop them, so a
+    * late ACK cannot write to a deleted row.
+    */
   def deleteHistory(groupId: ByteVector): IO[Either[ServiceError, Unit]] =
     withGroup(groupId) { record =>
       fold(record) match
         case Some(state) if state.members.contains(userPub) =>
-          store.deleteGroupHistory(groupId).map {
-            case Left(error) => Left(ServiceError.StoreFailed(error.code))
-            case Right(_)    => Right(())
-          }
+          for
+            ids     <- gateway.outgoingForGroup(groupId)
+            _       <- ids.foldLeft(IO.unit)((acc, id) => acc *> gateway.cancelOutgoing(id))
+            cleared <- awaitOutgoing(groupId, attempts = 40)
+            result  <-
+              if cleared then
+                store.deleteGroupHistory(groupId).map {
+                  case Left(error) => Left(ServiceError.StoreFailed(error.code))
+                  case Right(_)    => Right(())
+                }
+              else IO.pure(Left(ServiceError.StoreFailed("group:outgoing-busy")))
+          yield result
         case _                                              => IO.pure(Left(ServiceError.Forbidden("group:not-member")))
+    }
+
+  private def awaitOutgoing(groupId: ByteVector, attempts: Int): IO[Boolean] =
+    gateway.outgoingForGroup(groupId).flatMap {
+      case ids if ids.isEmpty => IO.pure(true)
+      case _ if attempts <= 0 => IO.pure(false)
+      case _                  => IO.sleep(50.millis) *> awaitOutgoing(groupId, attempts - 1)
     }
 
   def invites(): IO[Either[ServiceError, Value]] =
@@ -828,13 +854,19 @@ final class GroupService private (
         if holes.isEmpty then None else Some((author, device, holes))
       }
 
-  private def groupJson(record: GroupRecord, state: GroupState, names: Map[Ed25519Public, String]): Value =
+  private def groupJson(
+    record: GroupRecord,
+    state: GroupState,
+    names: Map[Ed25519Public, String],
+    blocked: Set[Ed25519Public],
+    globalBlocked: Set[Ed25519Public]
+  ): Value            =
     ujson.Obj(
-      "id"        -> record.id.toHex,
-      "name"      -> state.name,
-      "owner"     -> state.owner.bytes.toHex,
-      "dissolved" -> state.dissolved,
-      "members"   -> ujson.Arr(
+      "id"            -> record.id.toHex,
+      "name"          -> state.name,
+      "owner"         -> state.owner.bytes.toHex,
+      "dissolved"     -> state.dissolved,
+      "members"       -> ujson.Arr(
         state.members.toVector
           .sortBy { case (user, role) => (GroupRole.code(role), user.bytes.toHex) }
           .map { case (member, role) =>
@@ -845,7 +877,9 @@ final class GroupService private (
             )
           }*
       ),
-      "selfRole"  -> state.members.get(userPub).map(roleName).getOrElse("none")
+      "selfRole"      -> state.members.get(userPub).map(roleName).getOrElse("none"),
+      "blocked"       -> ujson.Arr(blocked.toVector.sortBy(_.bytes.toHex).map(user => ujson.Str(user.bytes.toHex))*),
+      "globalBlocked" -> ujson.Arr(globalBlocked.toVector.sortBy(_.bytes.toHex).map(user => ujson.Str(user.bytes.toHex))*)
     )
 
   private def messageJson(row: GroupMessageRow, names: Map[Ed25519Public, String]): Value =

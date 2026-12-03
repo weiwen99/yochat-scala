@@ -97,12 +97,20 @@ object S6E2E:
 
       // Blocking is local: A stops storing C's messages, without telling C anything.
       ensure(http.post(s"${trio.a.base}/api/chat-groups/$groupId/block", ujson.Obj("userPub" -> cUser)).ok, "block C failed")
+      ensure(
+        http.get(s"${trio.a.base}/api/chat-groups/$groupId/messages").json("group")("blocked").arr.exists(_.str == cUser),
+        "the group view does not show the local block, so it cannot be undone from the UI"
+      )
       val aRowsBeforeBlock = groupRows(trio.a, groupId)
       ensure(http.post(s"${trio.c.base}/api/chat-groups/$groupId/messages", ujson.Obj("body" -> "blocked words")).ok, "C send failed")
       Thread.sleep(1_500L)
       ensure(groupRows(trio.a, groupId) == aRowsBeforeBlock, "A stored a blocked member's message")
       ensure(!http.get(s"${trio.a.base}/api/chat-groups/$groupId/messages").json("messages").arr.exists(_.obj("body").str == "blocked words"), "A displayed a blocked message")
       ensure(http.post(s"${trio.a.base}/api/chat-groups/$groupId/unblock", ujson.Obj("userPub" -> cUser)).ok, "unblock C failed")
+      ensure(
+        !http.get(s"${trio.a.base}/api/chat-groups/$groupId/messages").json("group")("blocked").arr.exists(_.str == cUser),
+        "the group view still lists C as blocked after unblock"
+      )
       ensure(http.post(s"${trio.c.base}/api/chat-groups/$groupId/messages", ujson.Obj("body" -> "after unblock")).ok, "C send after unblock failed")
       awaitValue(trio.a, "A receives C after unblock") { _ =>
         val response = http.get(s"${trio.a.base}/api/chat-groups/$groupId/messages")
@@ -111,6 +119,10 @@ object S6E2E:
 
       // A global block applies to every common group, not just this one.
       ensure(http.post(s"${trio.a.base}/api/chat-groups/$groupId/block", ujson.Obj("userPub" -> cUser, "scope" -> "global")).ok, "global block C failed")
+      ensure(
+        http.get(s"${trio.a.base}/api/chat-groups/$groupId/messages").json("group")("globalBlocked").arr.exists(_.str == cUser),
+        "the group view does not show the global group block"
+      )
       val aRowsBeforeGlobal = groupRows(trio.a, groupId)
       ensure(http.post(s"${trio.c.base}/api/chat-groups/$groupId/messages", ujson.Obj("body" -> "globally blocked")).ok, "C send failed")
       Thread.sleep(1_500L)
@@ -120,6 +132,10 @@ object S6E2E:
         "A displayed a globally blocked message"
       )
       ensure(http.post(s"${trio.a.base}/api/chat-groups/$groupId/unblock", ujson.Obj("userPub" -> cUser, "scope" -> "global")).ok, "global unblock C failed")
+      ensure(
+        !http.get(s"${trio.a.base}/api/chat-groups/$groupId/messages").json("group")("globalBlocked").arr.exists(_.str == cUser),
+        "the group view still lists C as globally blocked after unblock"
+      )
       ensure(http.post(s"${trio.c.base}/api/chat-groups/$groupId/messages", ujson.Obj("body" -> "after global unblock")).ok, "C send after global unblock failed")
       awaitValue(trio.a, "A receives C after global unblock") { _ =>
         val response = http.get(s"${trio.a.base}/api/chat-groups/$groupId/messages")

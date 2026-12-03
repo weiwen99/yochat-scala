@@ -47,6 +47,20 @@ class GroupServiceSpec extends FunSuite:
         ()
       }
 
+    var outgoing: Vector[Long] = Vector.empty
+
+    private val cancelled = scala.collection.mutable.ArrayBuffer.empty[Long]
+
+    def outgoingForGroup(groupId: ByteVector): IO[Vector[Long]] = IO.pure(outgoing)
+
+    def cancelOutgoing(messageId: Long): IO[Unit] =
+      IO.delay {
+        cancelled += messageId
+        ()
+      }
+
+    def cancelledIds: Vector[Long] = cancelled.toVector
+
     def envelopes: Vector[GroupEnvelope] = sent.map(_._2).toVector
 
     def blockCalls: Vector[(ByteVector, Ed25519Public, Boolean)] = blocks.toVector
@@ -256,6 +270,18 @@ class GroupServiceSpec extends FunSuite:
       assertEquals(sent("sent").num.toInt, 0)
       assertEquals(env.outbox.envelopes.count(_.kind == GroupKind.Chat), 0)
       assertEquals(sent("unreachable").arr.map(_.str).toVector, Vector(env.peer.publicKey.bytes.toHex))
+    }
+  }
+
+  test("history deletion cancels outgoing first and refuses while the runtime still holds them") {
+    fixture { env =>
+      val record = right(env.service.create("群", Vector(env.peer.publicKey)).unsafeRunSync())
+      addMember(env, record.id, env.peer)
+      env.outbox.outgoing = Vector(7L)
+      assertEquals(env.service.deleteHistory(record.id).unsafeRunSync(), Left(ServiceError.StoreFailed("group:outgoing-busy")))
+      assertEquals(env.outbox.cancelledIds, Vector(7L))
+      env.outbox.outgoing = Vector.empty
+      assertEquals(env.service.deleteHistory(record.id).unsafeRunSync(), Right(()))
     }
   }
 
