@@ -17,6 +17,8 @@ enum RelayPayload:
   case DeviceList(bytes: ByteVector)
   case Fanout(bytes: ByteVector)
   case FanoutAck(bytes: ByteVector)
+  case FileControl(bytes: ByteVector)
+  case FileChunk(bytes: ByteVector)
 
 object RelayPayload:
 
@@ -28,6 +30,8 @@ object RelayPayload:
   private val DeviceListKind: Int   = 6
   private val FanoutKind: Int       = 7
   private val FanoutAckKind: Int    = 8
+  private val FileControlKind: Int  = 9
+  private val FileChunkKind: Int    = 10
   val MaxPayload: Int               = 1_048_774
 
   def byteSize(value: RelayPayload): Long =
@@ -40,6 +44,8 @@ object RelayPayload:
       case RelayPayload.DeviceList(payload)   => payload.size + 5L
       case RelayPayload.Fanout(payload)       => payload.size + 5L
       case RelayPayload.FanoutAck(payload)    => payload.size + 5L
+      case RelayPayload.FileControl(payload)  => payload.size + 5L
+      case RelayPayload.FileChunk(payload)    => payload.size + 5L
 
   def encode(value: RelayPayload): Either[String, ByteVector] =
     val (kind, bytes) = value match
@@ -51,6 +57,8 @@ object RelayPayload:
       case RelayPayload.DeviceList(payload)   => (DeviceListKind, payload)
       case RelayPayload.Fanout(payload)       => (FanoutKind, payload)
       case RelayPayload.FanoutAck(payload)    => (FanoutAckKind, payload)
+      case RelayPayload.FileControl(payload)  => (FileControlKind, payload)
+      case RelayPayload.FileChunk(payload)    => (FileChunkKind, payload)
     if bytes.size > MaxPayload.toLong then Left("payload-too-large")
     else
       val out  = new ByteArrayOutputStream(bytes.size.toInt + 5)
@@ -83,6 +91,8 @@ object RelayPayload:
             case DeviceListKind   => Right(RelayPayload.DeviceList(payload))
             case FanoutKind       => Right(RelayPayload.Fanout(payload))
             case FanoutAckKind    => Right(RelayPayload.FanoutAck(payload))
+            case FileControlKind  => Right(RelayPayload.FileControl(payload))
+            case FileChunkKind    => Right(RelayPayload.FileChunk(payload))
             case _                => Left("unknown-kind")
       catch case _: java.io.IOException => Left("invalid-payload")
 

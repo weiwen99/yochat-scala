@@ -18,10 +18,12 @@ final private[transport] class TransportError(message: String) extends RuntimeEx
 final class RelayClient private (
   incomingQueue: Queue[IO, RelayIncoming],
   deviceIncomingQueue: Queue[IO, RelayIncoming],
+  fileIncomingQueue: Queue[IO, RelayIncoming],
   updatesQueue: Queue[IO, Boolean],
   current: Ref[IO, Option[RelayConnection]],
   closed: Ref[IO, Boolean],
   inboundBudget: ByteBudget,
+  fileBudget: ByteBudget,
   supervisor: FiberIO[Unit]
 ):
 
@@ -40,6 +42,10 @@ final class RelayClient private (
   /** S2 device-sync frames are routed away from the S1 session runtime. */
   def deviceIncoming: IO[RelayIncoming] =
     deviceIncomingQueue.take.flatMap(value => inboundBudget.release(value.admittedBytes).as(value))
+
+  /** S5 file control and chunk frames have their own queue and byte budget so they never starve chat. */
+  def fileIncoming: IO[RelayIncoming] =
+    fileIncomingQueue.take.flatMap(value => fileBudget.release(value.admittedBytes).as(value))
 
   private[transport] def admittedBytes: IO[Long] = inboundBudget.currentBytes
 
@@ -72,7 +78,8 @@ object RelayClient:
   private val MaxBackoff: FiniteDuration     = 5.seconds
   private val ConnectTimeoutMs: Int          = 5_000
 
-  val DefaultMaxIncomingBytes: Long = 8L * 1024L * 1024L
+  val DefaultMaxIncomingBytes: Long     = 8L * 1024L * 1024L
+  val DefaultMaxFileIncomingBytes: Long = 64L * 1024L * 1024L
 
   def connect(
     host: String,
@@ -85,12 +92,15 @@ object RelayClient:
       for
         incoming       <- Queue.bounded[IO, RelayIncoming](math.max(1, capacity))
         deviceIncoming <- Queue.bounded[IO, RelayIncoming](math.max(1, capacity))
+        fileIncoming   <- Queue.bounded[IO, RelayIncoming](256)
         updates        <- Queue.bounded[IO, Boolean](16)
         current        <- Ref.of[IO, Option[RelayConnection]](None)
         closed         <- Ref.of[IO, Boolean](false)
         inboundBudget  <- ByteBudget.create(maxIncomingBytes)
-        supervisor     <- supervise(host, port, localDevice, incoming, deviceIncoming, updates, current, closed, inboundBudget).start
-      yield new RelayClient(incoming, deviceIncoming, updates, current, closed, inboundBudget, supervisor)
+        fileBudget     <- ByteBudget.create(DefaultMaxFileIncomingBytes)
+        supervisor     <-
+          supervise(host, port, localDevice, incoming, deviceIncoming, fileIncoming, updates, current, closed, inboundBudget, fileBudget).start
+      yield new RelayClient(incoming, deviceIncoming, fileIncoming, updates, current, closed, inboundBudget, fileBudget, supervisor)
     }(_.close)
 
   private def supervise(
@@ -99,10 +109,12 @@ object RelayClient:
     localDevice: Ed25519Public,
     incoming: Queue[IO, RelayIncoming],
     deviceIncoming: Queue[IO, RelayIncoming],
+    fileIncoming: Queue[IO, RelayIncoming],
     updates: Queue[IO, Boolean],
     current: Ref[IO, Option[RelayConnection]],
     closed: Ref[IO, Boolean],
-    inboundBudget: ByteBudget
+    inboundBudget: ByteBudget,
+    fileBudget: ByteBudget
   ): IO[Unit] =
     def loop(backoff: FiniteDuration): IO[Unit] =
       RelayClient.readRef(closed).flatMap {
@@ -116,7 +128,7 @@ object RelayClient:
                 case true  => value.close
                 case false =>
                   current.set(Some(value)) *> updates.tryOffer(true) *>
-                    value.readLoop(incoming, deviceIncoming, inboundBudget).start.flatMap(_.join) *>
+                    value.readLoop(incoming, deviceIncoming, fileIncoming, inboundBudget, fileBudget).start.flatMap(_.join) *>
                     value.close *> current.set(None) *> updates.tryOffer(false) *> IO.sleep(backoff) *> loop(InitialBackoff)
               }
           }
@@ -178,25 +190,29 @@ final private[transport] class RelayConnection(
   def readLoop(
     incoming: Queue[IO, RelayIncoming],
     deviceIncoming: Queue[IO, RelayIncoming],
-    budget: ByteBudget
+    fileIncoming: Queue[IO, RelayIncoming],
+    budget: ByteBudget,
+    fileBudget: ByteBudget
   ): IO[Unit] =
     def admit(from: Ed25519Public, payload: RelayPayload): IO[Unit] =
-      val bytes = RelayPayload.byteSize(payload)
-      val queue =
+      val bytes                   = RelayPayload.byteSize(payload)
+      val (queue, selectedBudget) =
         payload match
-          case _: RelayPayload.DeviceSync => deviceIncoming
-          case _: RelayPayload.DeviceList => deviceIncoming
-          case _: RelayPayload.Fanout     => deviceIncoming
-          case _: RelayPayload.FanoutAck  => deviceIncoming
-          case _                          => incoming
-      budget.tryReserve(bytes).flatMap {
+          case _: RelayPayload.DeviceSync  => (deviceIncoming, budget)
+          case _: RelayPayload.DeviceList  => (deviceIncoming, budget)
+          case _: RelayPayload.Fanout      => (deviceIncoming, budget)
+          case _: RelayPayload.FanoutAck   => (deviceIncoming, budget)
+          case _: RelayPayload.FileControl => (fileIncoming, fileBudget)
+          case _: RelayPayload.FileChunk   => (fileIncoming, fileBudget)
+          case _                           => (incoming, budget)
+      selectedBudget.tryReserve(bytes).flatMap {
         case false => IO.unit
         case true  =>
           queue
             .tryOffer(RelayIncoming(from, payload, bytes))
             .flatMap {
               case true  => IO.unit
-              case false => budget.release(bytes)
+              case false => selectedBudget.release(bytes)
             }
       }
 
