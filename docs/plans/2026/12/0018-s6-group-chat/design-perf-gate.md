@@ -13,7 +13,7 @@ Status: frozen 2026-12-03 before the first measured run. This supplement defines
 | 工程师日 | 未给 | 2–3（估算；与 `impl.md` P4 一致，复用 m1 不建专用主机故取低端） | — |
 | 发布波次 | 1 | 1（无产品代码变更） | 1× |
 
-行数观测：生产 0 行；测试新增 649 行（`GroupScaleE2E`）+ `E2ESupport` 的 `pid`/`rssKb` 与共享 `handshake`，实测；初稿估算 300 行，差约 2×，估算不精确已记录。持续代价：`check.sh` 单次新增约 4–6 分钟（估算：16 JVM 启动 + 120 次握手 + 2×1,000 条扇出），开发期按 `verification.md` 的 Check scope 只在可集成批次跑全量。
+行数观测：生产 0 行；测试新增 726 行（`GroupScaleE2E`）+ 37 行（`E2ESupport` 的 `pid`/`rssKb` 与共享 `handshake`），实测；初稿估算 300 行，差约 2.5×，估算不精确已记录。持续代价：`check.sh` 单次新增约 4–6 分钟（估算：16 JVM 启动 + 120 次握手 + 2×1,000 条扇出），开发期按 `verification.md` 的 Check scope 只在可集成批次跑全量。
 
 不新增表、组件或配置：门只驱动既有 `server` 与 `store`。harness 属测试代码，不受生产文件 2,000 行上限约束。
 

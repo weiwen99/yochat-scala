@@ -1,6 +1,6 @@
 # Plan 0018 metadata
 
-- Status: design frozen (2026-12-03; two-axis review P1=0); implementation delivered 2026-12-03 and implementation review rounds 1–3 closed (P1=0), except the 16-member performance gate, escalated to the owner; functional gates green; the host-bound `ThroughputSpec` and `server.e2e PERF#10K` timing gates fail identically on baseline `0e6abe7`; see `impl.md`
+- Status: design frozen (2026-12-03; two-axis review P1=0); implementation delivered 2026-12-03; implementation review rounds 1–5 closed (P1=0), including the 16-member performance gate (ADR-0021): harness implemented, `server.groupPerf` PASS on m1 baseline three times (min 58,887 / median 59,158 / max 61,414 ms against 120,000 ms), receipts in `impl.md`; functional gates green; the host-bound `ThroughputSpec` and `server.e2e PERF#10K` timing gates fail identically on baseline `0e6abe7` and are unchanged; see `impl.md`
 - Title: S6 群聊：成员、角色与群消息
 - Live spec: `.scratch/s6-group-chat/spec.md`
 - 三波：S6-A 群会话与群消息（3）/ S6-B 成员与角色（4）/ S6-C 群治理与恢复（1 + 加固）

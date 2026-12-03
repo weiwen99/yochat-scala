@@ -148,3 +148,112 @@ Round 3 结论：P1=0；新增发现 6 条（2 P2、4 P3），均已修复或记
 - A blocked group message is acknowledged, advances the session ratchet (which is persisted) and is never written to `messages` or shown. Because no row records its sequence, a restart rebuilds the conversation without that sequence; the next message from the blocked author is then buffered behind a gap that blocking suppresses. Unblocking clears it: the gap request goes out and the author resends. Eliminating the restart hole needs a persisted per-author `nextSeq` (or a stored tombstone) and is deferred.
 - A member re-added after removal keeps the first join baseline; they cannot fetch messages from before the first join, including the gap in between. This matches the "new member sees no history" rule.
 - `reconcile()` replays stored control messages once when the service starts; a crash between persisting a control message and applying it is repaired on the next process start, not mid-session.
+
+## 16-member scale gate（ADR-0021，2026-12-03）
+
+实现评审 P4 关闭。口径以 ADR-0021 为准；本节记录实际交付与回执。
+
+### 交付
+
+- `server/test/src/yochat/server/e2e/GroupScaleE2E.scala`（726 行）：1 relay（driver JVM 内）+ 16 个 `ServiceProcess`（A–P）+ driver；120 对两两握手（15 轮 × 8 对，圆桌法）；A 建 16 人群、15 人依次接受；功能断言（16 进程 `memberCount=16`、每位收件人恰一条、A 视图同一 `authorSeq` 一行且 `delivered`、`functional_delivered=15`）；warmup 200 + measured 1,000（正文精确 128 字节、32 个群 POST 并发）；计时取「15 名收件人各覆盖 1,000 个 measured 序号」与「A 的 15,000 份副本全部 Delivered」较晚者；25ms 直读 SQLite，连接与语句复用；逐进程 RSS；密文 `LENGTH(wire)` p50；A 侧 `author_seq` 区间断言；失败分类与部分量回执；进程树 shutdown hook。
+- `E2ESupport.scala`（+37）：`ServiceProcess.pid`/`rssKb`（5s 超时）与共享 `E2EEnvironment.handshake`；`S6E2E` 改用共享实现，行为不变（S6E2E 回执仍 PASS）。
+- `build.mill`：`server.groupE2e`（功能，开发入口）、`server.groupPerf`（门）、`server.groupObserve`（观测）。
+- `check.sh`：`server.s6e2e` 之后加入 `./mill server.groupPerf`；这是唯一进门禁的群体性能目标。
+
+### 回执（host_role=baseline，dirty_files=0，head `b402412`）
+
+| run | receipt | load1 | duration_ms | receivers_max_ms | ack_ms | frames | ciphertext_p50 | rss_median_mb | rss_max_mb (process) | queue_full |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | `tmp/checks/1796308525483/group-perf.json` | 7.23 | 61414 | 61260 | 61414 | 15 | 5595 | 46.34 | 74.11 (O) | 0 |
+| 2 | `tmp/checks/1796308906958/group-perf.json` | 6.87 | 58887 | 58849 | 58887 | 15 | 5595 | 48.02 | 85.48 (A) | 0 |
+| 3 | `tmp/checks/1796309193545/group-perf.json` | 7.92 | 59158 | 59073 | 59158 | 15 | 5595 | 36.52 | 84.86 (C) | 0 |
+
+- min 58,887 ms / median 59,158 ms / max 61,414 ms，硬门 120,000 ms；三次均 `verdict=PASS`、`queue_full=0`（该字段注明 source=not-exposed-by-group-api）。
+- 功能回执：`tmp/checks/1796308218062/group-e2e.json`，`functional_delivered=15`。
+- 参考（不同 head，不作最终回执）：`2eaa9cb` 上同样口径 59,463 / 59,604 / 60,986 ms，均 PASS；一次 dirty 调试运行在 load≈15 下 61,089 ms，按 ADR 不计入基线。
+
+### 实际运行
+
+- x1：`server.test.compile`、`server.test`（452/452）、`server.s6e2e`、`server.checkFormat`、`server.fix --check` PASS。
+- m1：`server.groupE2e` PASS（52s）；`server.groupPerf` 三次 PASS（上表），每次运行前 `uptime` 1 分钟负载 <8（5.4–7.9），`ulimit -n` 8192。
+- 未跑：z1 的 `server.groupObserve` 观测；m1 上完整 `./check.sh`（既有机器绑定红门 `ThroughputSpec` 与 `PERF#10K` 不变，本批未修、未放宽）；测试源码的 format/scalafix 门（见 engineering.md 新条目）。
+
+## Implementation review round 4（16-member scale gate）
+
+对象：`5413bda`（diff `26a835e..5413bda`），两轴并行，代码与文本同批。发现：Standards P1 3 / P2 5 / P3 7；Spec P1 2 / P2 8 / P3 12。处置如下（修复提交 `920abfc`、`2eaa9cb`、`b402412`；复审见 Round 5）。
+
+### Standards
+
+| # | 发现 | 处置与关闭证据 |
+| --- | --- | --- |
+| S-P1-1 | 300s 安全网=INCOMPLETE 与 120s 立即判红未实现，超时全报 FAIL | 已修：`RunFailure` 分类；baseline 120s（poller 用剩余时间）、observation 300s、setup 240s、warmup 300s；退出码 1/3 分开 |
+| S-P1-2 | 五类失败在写回执前抛出，红了无回执 | 已修：所有 catch 分支写回执 + `failure_class`；`withCluster` 放行 `RunFailure`；失败回执含部分量与进程日志尾部 |
+| S-P1-3 | `host_role`/`verdict_eligible` 自评；负载/ulimit 只记录不判 | 已修：baseline 由 `host == YOCHAT_BASELINE_HOST` 判定；非 baseline 不带 `--observe` → INCOMPLETE/host_role；baseline 读 load1/ulimit 且不达标 → INCOMPLETE/precondition |
+| S-P2-1 | state 用裸整数（5 / IN (1,2)） | 已修：`MessageState.code` 与 `GroupMessageDirection.code` |
+| S-P2-2 | 回执字段与 ADR-0021 §5 不符（queue_full、p50、RSS、命名） | 已修：pending 峰值 + 来源、`ciphertext_bytes_p50/max`、逐进程 `rss_delta_mb`、`receivers_names`、`queue_full_source`、scala 运行时版本 |
+| S-P2-3 | catch-all 包装与 poller 根因只进 stdout | 已修：RunFailure 直通；poller 失败写入 failure 与诊断日志 |
+| S-P2-4 | 握手 180s×15 轮无全局期限；自造 240s 阈值 | 已修：全局 setup 240s，逐轮用剩余时间；超时 INCOMPLETE |
+| S-P2-5 | 进程树无回收路径；InterruptedException 不捕获 | 已修：shutdown hook + 幂等 `Cluster.close`；InterruptedException → INCOMPLETE/3 |
+| S-P3-1 | 计时起点两个 | 已修：`poller.begin()` 后立即 start/send，发送与排空同一时钟 |
+| S-P3-2 | warmup 按查询开连接 | 已修：`ReceiverCounters` 复用连接与语句 |
+| S-P3-3 | 死代码与第三份 handshake | 已修：删除未用字段/别名；`E2EEnvironment.handshake` 共用，S6E2E 改调 |
+| S-P3-4 | 测试源码不在 checkFormat/fix 门 | 记录：`engineering.md` 新增条目，测试源码手工对齐、给测试模块接门禁单列；本文件已按 144 列折行 |
+| S-P3-5 | 子进程无界等待、scala 硬编码 | 已修：`commandOutput` 5s 超时并关流；scala 取运行时版本；`rssKb` 5s 超时 |
+| S-P3-6 | observe 写 PASS；pending 语义未注 | 已修：OBSERVED；`pending_source=db-rows-sample-200ms` |
+| S-P3-7 | 行数记录失真 | 已修：补充记实测 726 + 37 行 |
+
+### Spec
+
+| # | 发现 | 处置与关闭证据 |
+| --- | --- | --- |
+| P-P1-1 | 正文实测 7 字节，非 ADR 冻结的 128 字节 | 已修：`body()` 补足 128 字节并逐条自检，回执 `body_bytes=128` |
+| P-P1-2 | 无 INCOMPLETE、失败不写回执 | 已修：见 S-P1-1/S-P1-2；ADR 分阶段期限 |
+| P-P2-1 | host_role/observe 无入口 | 已修：`server.groupObserve`；非 baseline 必须显式 `--observe` |
+| P-P2-2 | observe 写 PASS | 已修：`OBSERVED` + `verdict_eligible=false` |
+| P-P2-3 | 120s 不即判 | 已修：await 用 `GateMs - 已发送时长`；发送批间检查 |
+| P-P2-4 | 回执缺 queue_full/p50/逐进程 RSS/序号窗口 | 已修：字段补齐；queue_full 注明不可由群 API 观测 |
+| P-P2-5 | A 视图 delivered 证明不了 15 份 Delivered | 已修：`functional_delivered` 直接数 A 侧 15 份 `state=5`，30s 轮询 |
+| P-P2-6 | RSS 读失败写 0.0 | 已修：null + `rss_available=false`；负增量保留 |
+| P-P2-7 | 负载/ulimit 只记录不判 | 已修：precondition INCOMPLETE；读不到不再算满足 |
+| P-P2-8 | impl.md 未更新 | 本节与 `meta.md` 已更新 |
+| P-P2-9 | design.md/ADR-0019 无修订指针 | 已修：两处加 ADR-0021 指针 |
+| P-P3-1 | state 字面量 | 已修（同 S-P2-1） |
+| P-P3-2 | 重复序号未检 | 已修：A 侧 `author_seq` 区间断言（distinct=1000、min/max=from/to）；收件人侧因主键不可重复，注释说明 |
+| P-P3-3 | 序号区间未对账 | 已修（同上） |
+| P-P3-4 | 计时起点 | 已修（同 S-P3-1） |
+| P-P3-5 | warmup 连接 | 已修（同 S-P3-2） |
+| P-P3-6 | 中位数偶数取上中位 | 已修：偶数取两中值均值 |
+| P-P3-7 | 自造 240s 阈值 | 已修：改为 setup 期限，只影响 INCOMPLETE |
+| P-P3-8 | 功能回执与性能回执同形 | 已修：`kind` + `verdict_eligible=false` + `functional_body_bytes` |
+| P-P3-9 | receivers 无名称、失败 .log 缺日志 | 已修：`receivers_names`；失败时 `.log` 附 16 份进程尾部 |
+| P-P3-10 | 32 在飞的语义 | 已修：ADR 写明进程级 32 槽与批屏障 |
+| P-P3-11 | messages 视图 dedupe 前截断 | 记录：harness 的视图断言在负载前；产品行为未改，列入已知限制 |
+| P-P3-12 | relay 在 driver JVM | 已修：ADR 与回执写明 in-process |
+
+### Round 5（复审修复 diff，`5413bda..b402412`）
+
+复审只覆盖修复 diff 与上轮关闭项。上轮 P1/P2 全部关闭或记录；新发现 6 个 P1，全部在 `b402412` 关闭：
+
+| # | 发现 | 关闭证据 |
+| --- | --- | --- |
+| R5-1 | 观测模式发送阶段仍按 120s 判 FAIL | `sendBatches` 期限检查加 `!observing`；观测唯一期限 300s |
+| R5-2 | `functional_delivered` 无等待，正确实现也可能红 | 改为 30s 轮询 15 份 Delivered |
+| R5-3 | `queue_full` 结构性恒 0（群 API 折叠成 unreachable） | 记 `unreachable_count` 与 `queue_full_source`；sent 不足优先归 unreachable |
+| R5-4 | 失败回执缺部分量和进程日志，临时目录已删 | `recordPollerPartial` + `cluster.diagnostics` 写 `.log` |
+| R5-5 | 判据资格可被主机名字符串静默跳过（OBSERVED + exit 0） | 非 baseline 无 `--observe` → INCOMPLETE/host_role exit 3；baseline 前置条件不达标 → INCOMPLETE |
+| R5-6 | 10s 单请求与 30s 批超时未区分 | `request_timeout` 与 `batch_timeout` 分开 |
+
+Round 5 结论：P1=0；新增发现均已在 `b402412` 关闭；停止评审，进入最终回执（上表）。
+
+## Known limits update（2026-12-03）
+
+以下条目取代本文件早前「16-member performance gate is not implemented」及 P4「未关闭」的记录（impl.md append-only，旧句保留作历史）：
+
+- 16 人群 1,000 条性能门已实现并有 m1 baseline 回执（ADR-0021）；单次判决，首份基线 3 次 min/median/max 见上。
+- 门只覆盖单作者 A 对 15 名收件人的扇出；v1 不保证 16 人同时发言的完成时间，多作者并发未测量。
+- 群 API 不暴露 `queue-full`：逐收件人队列满折叠为 `unreachable` 且仍返回 200，回执记 `unreachable_count`；`queue_full` 仅供 1:1 409 路径，群门不产生。
+- RSS 观测上限按中位数判定；最终 3 次中位 36.5–48.0 MB。单进程最大增量在 `2eaa9cb` 的三次运行里出现过 A≈602–652 MB（A 持有 15,000 份 outbound），在 `b402412` 的三次运行里最大 74–85 MB；差异来自 GC 时机，记录不判红。
+- `messages` 群视图先按行 `LIMIT`（默认 200、硬顶 1,000）再 dedupe（`GroupService.messages`），harness 的视图断言只发生在负载前，不受影响；产品行为未改。
+- 测试源码不在 `checkFormat`/`fix` 门内（`engineering.md` 已记录）；新测试文件手工按 `.scalafmt.conf` 对齐。
+- z1 的 Linux 观测（`server.groupObserve`）未运行；其回执结构与 baseline 相同但 `verdict_eligible=false`。
+- 非 baseline 主机不带 `--observe` 运行 `server.groupPerf` 会以 INCOMPLETE/host_role 退出（exit 3），不静默跳过判定。
