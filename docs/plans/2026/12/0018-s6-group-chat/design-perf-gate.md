@@ -13,7 +13,7 @@ Status: frozen 2026-12-03 before the first measured run. This supplement defines
 | 工程师日 | 未给 | 2–3（估算；与 `impl.md` P4 一致，复用 m1 不建专用主机故取低端） | — |
 | 发布波次 | 1 | 1（无产品代码变更） | 1× |
 
-行数观测：生产 0 行；测试新增约 300 行（估算）。持续代价：`check.sh` 单次新增约 4–6 分钟（估算：16 JVM 启动 + 120 次握手 + 2×1,000 条扇出），开发期按 `verification.md` 的 Check scope 只在可集成批次跑全量。
+行数观测：生产 0 行；测试新增 659 行（`GroupScaleE2E`）+ 16 行（`E2ESupport` 的 `pid`/`rssKb`），实测；初稿估算 300 行，差 2.2×，估算不精确已记录。持续代价：`check.sh` 单次新增约 4–6 分钟（估算：16 JVM 启动 + 120 次握手 + 2×1,000 条扇出），开发期按 `verification.md` 的 Check scope 只在可集成批次跑全量。
 
 不新增表、组件或配置：门只驱动既有 `server` 与 `store`。harness 属测试代码，不受生产文件 2,000 行上限约束。
 
@@ -51,8 +51,8 @@ Status: frozen 2026-12-03 before the first measured run. This supplement defines
   - 超 120s 立即 FAIL 并停止发送；整体 300s 安全网 → INCOMPLETE；
   - RSS：16 个 server 进程（不含 driver/relay），`ps -o rss=`，中位数与最大值；
   - 帧数与体积：任一 measured `authorSeq` 的 15 份副本，`LENGTH(wire)` 合计 p50。
-- `build.mill`：`server.groupE2e`（功能，开发入口）与 `server.groupPerf`（`--perf`）。`server.groupPerf` 包含全部功能断言；`check.sh` 只跑它。
-- `check.sh`：在 `server.s6e2e` 之后加入 `./mill server.groupPerf`。
+- `build.mill`：`server.groupE2e`（功能，开发入口）、`server.groupPerf`（`--perf`）与 `server.groupObserve`（`--perf --observe`，非基准主机观测）。`server.groupPerf` 包含全部功能断言；`check.sh` 只跑它。
+- `check.sh`：在 `server.s6e2e` 之后加入 `./mill server.groupPerf`。非基准主机（`host` 不等于 `YOCHAT_BASELINE_HOST`，默认 `m1.local`）自动进入观测，只写 `OBSERVED`/`verdict_eligible=false`，不产生判定。
 
 为什么新建文件而不扩展现有 harness：`S6E2E` 的固定契约是三人群功能路径，其 trio 生命周期与握手调度都是私有的、按 3 进程写死；16 进程集群需要另一套调度（15 轮完全图握手、16 路成员等待），塞进 `S6E2E` 会让每次功能门都多跑一遍 120 次握手，改变已冻结契约的运行时长。`S2E2E --perf` 的先例是同一拓扑的另一种测量，不是换规模，故不适用。
 

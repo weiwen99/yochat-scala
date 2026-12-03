@@ -8,6 +8,7 @@ Project-specific Scala and build rules. Read the `scala-best-practices` skill fi
 - Pekko 1.6.x and Pekko HTTP 1.3.x for the local service; ScalaJS + Laminar for the UI; Electron for the shell.
 - scalafmt and scalafix follow CFA: `maxColumn = 144`, `align.preset = most`, sorted imports; `ExplicitResultTypes`, `RemoveUnused`, `DisableSyntax` (`noVars`, `noNulls`, `noReturns`, `noWhileLoops`, `noAsInstanceOf`, `noIsInstanceOf`, `no-sealed-trait`) in main sources. Test sources may relax framework conventions only.
 - `-Werror`; warnings are build failures. Unused imports/locals/params are failures.
+- `./check.sh` 的 `checkFormat`/`fix` 只覆盖各模块主源码（`<module>.checkFormat`/`<module>.fix` 不含 `<module>.test`）；测试源码因此不受 scalafmt/scalafix 自动门约束。新增测试文件仍按 `.scalafmt.conf` 手工对齐；测试里的 `var`/`while` 只允许用于测试驱动（如轮询器）与既有断言写法，不得进入主源码。给测试模块接门禁是单独的重构，不在 S6 内。
 - Gate entry: `./check.sh` (unicode safety, format, scalafix, compile, tests, performance). Auto-fix: `./fix.sh`. `just` recipes, if added, must call the same gates; no second gate list.
 
 ## Module layout

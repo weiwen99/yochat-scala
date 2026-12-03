@@ -30,9 +30,9 @@ object S6E2E:
   private def run(): String =
     withTrio { trio =>
       val handshakes = Vector(
-        handshake(trio.a, trio.b),
-        handshake(trio.a, trio.c),
-        handshake(trio.b, trio.c)
+        E2EEnvironment.handshake(trio.a, trio.b),
+        E2EEnvironment.handshake(trio.a, trio.c),
+        E2EEnvironment.handshake(trio.b, trio.c)
       )
       val aUser = trio.a.identityUser
       val bUser = trio.b.identityUser
@@ -292,23 +292,6 @@ object S6E2E:
 
   private def ensure(value: Boolean, message: => String): Unit =
     if !value then throw new AssertionError(message)
-
-  private final case class HandshakeResult(aUser: String, bUser: String)
-
-  private def handshake(a: ServiceProcess, b: ServiceProcess): HandshakeResult =
-    val aUser              = a.identityUser
-    val bUser              = b.identityUser
-    val (invitationId, text) = a.createInvitation(Some(s"@${b.name}"))
-    val received            = b.receiveInvitation(text, Some(s"@${a.name}"))
-    ensure(received == invitationId, "invitation id mismatch")
-    b.acceptInvitation(invitationId)
-    a.awaitContacts(bUser)
-    b.awaitContacts(aUser)
-    a.verifySafety(bUser)
-    b.verifySafety(aUser)
-    a.awaitSafety(bUser, verified = true)
-    b.awaitSafety(aUser, verified = true)
-    HandshakeResult(aUser, bUser)
 
   private final case class Trio(a: ServiceProcess, b: ServiceProcess, c: ServiceProcess, relay: RelayHandle):
     def close(): Unit =

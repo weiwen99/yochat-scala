@@ -238,6 +238,23 @@ object server extends CommonModule with ScalafmtModule with ScalafixModule:
     ()
   }
 
+  /** Non-baseline observation entry (ADR-0021): same topology and 1,000 messages, never a gate verdict. */
+  def groupObserve(): Command[Unit] = Task.Command {
+    os.proc(
+      "java",
+      "-cp",
+      test.runClasspath().map(_.path).mkString(java.io.File.pathSeparator),
+      "yochat.server.e2e.GroupScaleE2E",
+      "--perf",
+      "--observe"
+    ).call(
+      cwd = moduleDir,
+      stdout = os.Inherit,
+      stderr = os.Inherit
+    )
+    ()
+  }
+
   def s5mirrore2e(): Command[Unit] = Task.Command {
     os.proc("java", "-cp", test.runClasspath().map(_.path).mkString(java.io.File.pathSeparator), "yochat.server.e2e.S5MirrorE2E").call(
       cwd = moduleDir,

@@ -503,6 +503,22 @@ object E2EEnvironment:
       E2E.deleteTree(dirA)
       E2E.deleteTree(dirB)
 
+  /** One mutual invitation, acceptance, contact visibility and safety verification; shared by every multi-process harness. */
+  def handshake(left: ServiceProcess, right: ServiceProcess): Unit =
+    val leftUser             = left.identityUser
+    val rightUser            = right.identityUser
+    val (invitationId, text) = left.createInvitation(Some(s"@${right.name}"))
+    val received             = right.receiveInvitation(text, Some(s"@${left.name}"))
+    if received != invitationId then
+      throw new AssertionError(s"invitation id mismatch: issued=$invitationId received=$received")
+    right.acceptInvitation(invitationId)
+    left.awaitContacts(rightUser)
+    right.awaitContacts(leftUser)
+    left.verifySafety(rightUser)
+    right.verifySafety(leftUser)
+    left.awaitSafety(rightUser, verified = true)
+    right.awaitSafety(leftUser, verified = true)
+
   def handshake(pair: Pair): Handshake =
     val aUser = pair.a.identityUser
     val bUser = pair.b.identityUser

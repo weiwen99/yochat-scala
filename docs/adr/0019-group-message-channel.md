@@ -1,6 +1,6 @@
 # 群消息通道与投递
 
-**状态**: accepted (2026-12-03)。Plan 0018 设计冻结；S6 的群消息载荷、投递、去重与缺口决定。§4 缺口下限、§5 全局拉黑范围与改名事件由 ADR-0020 修订。不改变 S1–S5 的行为契约，不新增中继载荷。
+**状态**: accepted (2026-12-03)。Plan 0018 设计冻结；S6 的群消息载荷、投递、去重与缺口决定。§4 缺口下限、§5 全局拉黑范围与改名事件由 ADR-0020 修订；§10 的测量口径由 ADR-0021 修订（阈值不变）。不改变 S1–S5 的行为契约，不新增中继载荷。
 
 **前序**: ADR-0003（v1 范围）、ADR-0006（加密）、ADR-0007（存储与密钥）、ADR-0008（送达）、ADR-0010/0011（S2 设备边界）、ADR-0016（S5 平台边界）、ADR-0017（文件协议）、ADR-0018（群成员与收敛）。
 
@@ -95,6 +95,8 @@
 - 锁序接 ADR-0018：`… groups → group_ops → group_invites → group_blocks → group_received → … → meta`；`group_author_clock` 在 `messages` 之前读取并递增，单独短事务。
 
 ### 10. 性能
+
+本节测量口径由 ADR-0021 修订：判据主机 m1、`server.groupPerf` 含功能断言、一份回执替代 `groupE2E`+`groupPerf` 两份；阈值不变。
 
 - 现有 1k/10k 一对一聊天门不变，不回归。
 - 新增 `server.groupE2E` 与 `GroupPerf`：16 人群、1,000 条消息，端到端完成时间硬门 <120s；进程 RSS 增量中位 ≤400 MiB 作为观测上限；记录单条发送的加密份数（应等于 15）、`duration_ms`、`messages`、`members`、`rss_delta_mb`，写入 `tmp/checks/`。若首次运行超门，按 R2/R6 在 `impl.md` 记录并降级为观测，不静默放宽。
