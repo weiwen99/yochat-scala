@@ -13,6 +13,10 @@ import yochat.store.{
   ConversationRecord,
   CutoverEvidence,
   CutoverRole,
+  FileDirection,
+  FileSendInsert,
+  FileSendMeta,
+  FileSendStatus,
   HandshakeWrite,
   InvitationData,
   InvitationState,
@@ -198,8 +202,8 @@ final class AppEffectExecutor(
     for
       conversation <- ensureConversation(message.conversationId, session, lock)
       result       <- conversation match
-                        case Left(error) => IO.pure(Left(error))
-                        case Right(_)    =>
+                        case Left(error)               => IO.pure(Left(error))
+                        case Right(conversationRecord) =>
                           store
                             .appendOutbound(
                               session.state,
@@ -213,7 +217,8 @@ final class AppEffectExecutor(
                               message.wire.bytes,
                               MessageState.Pending,
                               message.attempts,
-                              message.order
+                              message.order,
+                              fileInsertOutbound(message, conversationRecord.peerUserPub)
                             )
                             .flatMap {
                               case Right(append) =>
@@ -273,7 +278,8 @@ final class AppEffectExecutor(
                                                message.seq,
                                                message.body,
                                                message.wire.bytes,
-                                               message.order
+                                               message.order,
+                                               fileInsertInbound(message, session)
                                              )
                                            else
                                              store.appendInboundAndRetire(
@@ -287,7 +293,8 @@ final class AppEffectExecutor(
                                                message.body,
                                                message.wire.bytes,
                                                retired,
-                                               message.order
+                                               message.order,
+                                               fileInsertInbound(message, session)
                                              )
                                           ).flatMap {
                                             case Left(error)   => IO.pure(Left(AppExecutionError.StoreFailed(error)))
@@ -478,6 +485,63 @@ final class AppEffectExecutor(
                         .setMessageStateByKey(conversationId, sessionId, authorPub, devicePub, seq, record.state, next, lock)
                         .map(mapStore)
     yield result
+
+  private def fileInsertOutbound(message: yochat.core.app.OutgoingMessage, peerUserPub: yochat.core.Ed25519Public): Option[FileSendInsert] =
+    message.file.map { attachment =>
+      val descriptor = attachment.descriptor
+      FileSendInsert(
+        descriptor.sendId,
+        message.conversationId,
+        FileDirection.Outbound,
+        peerUserPub,
+        message.peerDevicePub,
+        FileSendStatus.Active,
+        descriptor.expiresAt,
+        0L,
+        System.currentTimeMillis(), // scalafix:ok DisableSyntax.no-bare-clock
+        FileSendMeta(
+          descriptor.displayName,
+          descriptor.contentId,
+          descriptor.size,
+          descriptor.chunkSize,
+          descriptor.chunkCount,
+          descriptor.chunkRoot,
+          attachment.sourceMtime,
+          attachment.sourceSize,
+          attachment.sourcePath,
+          descriptor.copy
+        ),
+        attachment.leaves
+      )
+    }
+
+  private def fileInsertInbound(message: yochat.core.app.BufferedMessage, session: AppSession): Option[FileSendInsert] =
+    message.file.map { descriptor =>
+      FileSendInsert(
+        descriptor.sendId,
+        session.conversationId,
+        FileDirection.Inbound,
+        session.state.peerUserPub,
+        message.devicePub,
+        FileSendStatus.Active,
+        descriptor.expiresAt,
+        0L,
+        System.currentTimeMillis(), // scalafix:ok DisableSyntax.no-bare-clock
+        FileSendMeta(
+          descriptor.displayName,
+          descriptor.contentId,
+          descriptor.size,
+          descriptor.chunkSize,
+          descriptor.chunkCount,
+          descriptor.chunkRoot,
+          0L,
+          descriptor.size,
+          None,
+          copy = false
+        ),
+        None
+      )
+    }
 
   private def ensureConversation(
     conversationId: ByteVector,

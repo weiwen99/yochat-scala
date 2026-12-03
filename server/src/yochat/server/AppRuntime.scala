@@ -79,7 +79,8 @@ final class AppRuntime private (
     conversationId: ByteVector,
     body: String,
     s2bEnabled: Boolean = false,
-    quote: Option[yochat.core.QuoteRef] = None
+    quote: Option[yochat.core.QuoteRef] = None,
+    file: Option[yochat.core.FileAttachment] = None
   ): IO[Long] =
     for
       _        <- ensureReady
@@ -90,7 +91,7 @@ final class AppRuntime private (
                   else IO.raiseError(new RuntimeError("send-rejected"))
       id       <- messageIds.updateAndGet(AppRuntime.nextId)
       nonce    <- random.nonce
-      event     = AppEvent.UserSend(id, conversationId, Crypto.text(body), nonce, clock.millis(), s2bEnabled, quote)
+      event     = AppEvent.UserSend(id, conversationId, Crypto.text(body), nonce, clock.millis(), s2bEnabled, quote, file)
       reply    <- Deferred[IO, Either[String, Long]]
       accepted <- queue.tryOffer(RuntimeCommand.Send(id, event, reply))
       _        <- if accepted then IO.unit else IO.raiseError(new RuntimeError("event-queue-full"))
@@ -986,6 +987,8 @@ object AppRuntime:
         case RelayPayload.DeviceList(_)       => IO.pure(None)
         case RelayPayload.Fanout(_)           => IO.pure(None)
         case RelayPayload.FanoutAck(_)        => IO.pure(None)
+        case RelayPayload.FileControl(_)      => IO.pure(None)
+        case RelayPayload.FileChunk(_)        => IO.pure(None)
     }
 
   /** One admission predicate for every peer-derived entry: a blocked peer and a peer without an active contact are both denied. `Reply` uses

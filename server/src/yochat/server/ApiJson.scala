@@ -111,14 +111,16 @@ object ApiJson:
   def messages(
     records: List[MessageRecord],
     localUser: ByteVector,
-    quotes: Map[Long, yochat.store.MessageQuoteRecord] = Map.empty
+    quotes: Map[Long, yochat.store.MessageQuoteRecord] = Map.empty,
+    files: Map[Long, yochat.store.FileSendRecord] = Map.empty
   ): Value =
-    ujson.Arr(records.map(messageJson(_, localUser, quotes))*)
+    ujson.Arr(records.map(record => messageJson(record, localUser, quotes, files.get(record.id)))*)
 
   def messageJson(
     record: MessageRecord,
     localUser: ByteVector,
-    quotes: Map[Long, yochat.store.MessageQuoteRecord] = Map.empty
+    quotes: Map[Long, yochat.store.MessageQuoteRecord] = Map.empty,
+    file: Option[yochat.store.FileSendRecord] = None
   ): Value             =
     ujson.Obj(
       "id"             -> record.id,
@@ -137,6 +139,20 @@ object ApiJson:
             "seq"     -> quote.quotedSeq
           )
         }
+        .getOrElse(ujson.Null),
+      "file"           -> file
+        .map(send =>
+          ujson.Obj(
+            "sendId"      -> send.sendId.toHex,
+            "displayName" -> send.meta.displayName,
+            "size"        -> send.meta.size,
+            "expiresAt"   -> send.expiresAt,
+            "revision"    -> send.revision,
+            "status"      -> send.status.toString,
+            "copy"        -> send.meta.copy,
+            "direction"   -> send.direction.toString
+          )
+        )
         .getOrElse(ujson.Null)
     )
 

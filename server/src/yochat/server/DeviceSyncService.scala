@@ -5,6 +5,7 @@ import scodec.bits.ByteVector
 
 import yochat.core.{Ed25519Public, Key32}
 import yochat.core.s2.{JoinManifest, LogicalKey, ManifestKey, OrderStamp}
+import yochat.core.FileDescriptor
 import yochat.store.{ContactRecord, ConversationRecord, MessageRecord, MessageState, Store}
 import yochat.transport.{RelayClient, RelayPayload}
 
@@ -68,17 +69,33 @@ final class DeviceSyncService(
                       val selected   = packed._1
                       val first      = selected.headOption.map(_._2).getOrElse(lastAckedSyncSeq)
                       val last       = selected.lastOption.map(_._2).orElse(candidates.lastOption.map(_._2)).getOrElse(lastAckedSyncSeq)
-                      val records    = ujson.Obj(
-                        "contacts"      -> base("contacts"),
-                        "conversations" -> base("conversations"),
-                        "groups"        -> base("groups"),
-                        "messages"      -> ujson.Arr(selected.map { case (message, seq) =>
-                          messageJson(message, seq, orderMap.get(LogicalKey(message.conversationId, message.devicePub, message.seq)))
-                        }*)
-                      )
                       if baseSize > MaxBatchBytes || (messages.nonEmpty && selected.isEmpty) then IO.pure(Left("batch-too-large"))
                       else
                         for
+                          descriptors          <- selected.foldLeft(IO.pure(Map.empty[Long, FileDescriptor])) { case (acc, (message, _)) =>
+                                                    acc.flatMap(values =>
+                                                      store.loadFileSendByMessage(message.id).map {
+                                                        case Right(Some(record)) =>
+                                                          descriptorOf(record) match
+                                                            case Some(value) => values.updated(message.id, value)
+                                                            case None        => values
+                                                        case _                   => values
+                                                      }
+                                                    )
+                                                  }
+                          records               = ujson.Obj(
+                                                    "contacts"      -> base("contacts"),
+                                                    "conversations" -> base("conversations"),
+                                                    "groups"        -> base("groups"),
+                                                    "messages"      -> ujson.Arr(selected.map { case (message, seq) =>
+                                                      messageJson(
+                                                        message,
+                                                        seq,
+                                                        orderMap.get(LogicalKey(message.conversationId, message.devicePub, message.seq)),
+                                                        descriptors.get(message.id)
+                                                      )
+                                                    }*)
+                                                  )
                           (batchSeq, previous) <- readState
                           encoded              <- IO.fromEither(
                                                     DeviceSyncProtocol
@@ -140,7 +157,26 @@ final class DeviceSyncService(
       "createdAt"   -> record.createdAt
     )
 
-  private def messageJson(record: MessageRecord, syncSeq: Long, order: Option[OrderStamp]): ujson.Value =
+  private def descriptorOf(record: yochat.store.FileSendRecord): Option[FileDescriptor] =
+    val source = if record.direction == yochat.store.FileDirection.Outbound then store.identity.devicePublic else record.peerDevicePub
+    FileDescriptor
+      .validate(
+        FileDescriptor(
+          record.sendId,
+          record.meta.contentId,
+          record.meta.size,
+          record.meta.chunkSize,
+          record.meta.chunkCount,
+          record.meta.chunkRoot,
+          record.expiresAt,
+          source,
+          record.meta.copy,
+          record.meta.displayName
+        )
+      )
+      .toOption
+
+  private def messageJson(record: MessageRecord, syncSeq: Long, order: Option[OrderStamp], file: Option[FileDescriptor] = None): ujson.Value =
     val deleted = record.state == MessageState.Deleted
     val base    = ujson.Obj(
       "sourceId"       -> record.id,
@@ -156,6 +192,8 @@ final class DeviceSyncService(
       "deps"           -> ujson.Arr(order.toVector.flatMap(_.deps).map(dep => ujson.Arr(ujson.Str(dep.device.bytes.toHex), ujson.Num(dep.seq.toDouble)))*)
     )
     if !deleted then base("body") = new String(record.body.toArray, "UTF-8")
+    base("file") =
+      file.flatMap(value => FileDescriptor.encode(value).toOption).map(hex => ujson.Str(hex.toHex): ujson.Value).getOrElse(ujson.Null)
     base
 
   private def confirmationCode(record: ContactRecord): Int =

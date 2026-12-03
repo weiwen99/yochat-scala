@@ -7,7 +7,7 @@ import java.util.{Arrays, Base64}
 
 import scala.concurrent.duration.*
 
-import cats.effect.{IO, Ref}
+import cats.effect.{IO, Ref, Resource}
 import cats.effect.std.Semaphore
 import scodec.bits.ByteVector
 import ujson.Value
@@ -57,6 +57,7 @@ final private[server] case class Running(
   relay: RelayClient,
   pairing: DevicePairingService,
   scheduler: DeviceSyncScheduler,
+  files: Option[yochat.files.FileService],
   release: IO[Unit]
 ):
 
@@ -184,6 +185,17 @@ final class AppService private (
             case Left(error)        => IO.pure(Left(ServiceError.StoreFailed(error.code)))
             case Right(None)        => IO.pure(Left(ServiceError.NotFound))
             case Right(Some(value)) =>
+              val revokeFile =
+                if propagate then
+                  running.store.loadFileSendByMessage(messageId).flatMap {
+                    case Right(Some(send)) if send.direction == yochat.store.FileDirection.Outbound =>
+                      running.files match
+                        case Some(files) => files.revokeSend(send.peerUserPub, send.peerDevicePub, send.sendId).void
+                        case None        => IO.unit
+                    case _ => IO.unit
+                  }
+                else IO.unit
+              revokeFile *>
               value.undelivered
                 .foldLeft(IO.pure[Either[ServiceError, Int]](Right(0))) { (acc, id) =>
                   acc.flatMap {
@@ -478,11 +490,13 @@ final class AppService private (
             quotes  <- records match
                          case Left(error)   => IO.pure(Left(error))
                          case Right(values) => running.store.loadQuotes(values.map(_.id).toVector)
-          yield (records, orders, quotes) match
-            case (Left(error), _, _)                                  => Left(ServiceError.StoreFailed(error.code))
-            case (_, Left(error), _)                                  => Left(ServiceError.StoreFailed(error.code))
-            case (_, _, Left(error))                                  => Left(ServiceError.StoreFailed(error.code))
-            case (Right(values), Right(orderValues), Right(quoteMap)) =>
+            files   <- running.store.listFileSendsForConversation(conversationId)
+          yield (records, orders, quotes, files) match
+            case (Left(error), _, _, _)                                                  => Left(ServiceError.StoreFailed(error.code))
+            case (_, Left(error), _, _)                                                  => Left(ServiceError.StoreFailed(error.code))
+            case (_, _, Left(error), _)                                                  => Left(ServiceError.StoreFailed(error.code))
+            case (_, _, _, Left(error))                                                  => Left(ServiceError.StoreFailed(error.code))
+            case (Right(values), Right(orderValues), Right(quoteMap), Right(fileValues)) =>
               val localUser    = running.store.identity.userPublic.bytes
               val conversation = state.conversations.get(conversationId)
               val visible      = values.filter(record =>
@@ -490,7 +504,8 @@ final class AppService private (
                   conversation.exists(value => ApiJson.visible(record, value, localUser))
               )
               val ready        = ApiJson.ready(visible, orderValues.toMap)
-              Right(ApiJson.messages(ApiJson.ordered(ready, orderValues.toMap).takeRight(limit), localUser, quoteMap))
+              val fileMap      = fileValues.map(send => send.messageId -> send).toMap
+              Right(ApiJson.messages(ApiJson.ordered(ready, orderValues.toMap).takeRight(limit), localUser, quoteMap, fileMap))
       }
     }
 
@@ -680,6 +695,448 @@ final class AppService private (
         }
     }
 
+  // ---- S5 file transfer ----------------------------------------------------------------------------------------
+
+  private def withFileService[A](running: Running)(body: yochat.files.FileService => IO[A]): IO[A] =
+    running.files match
+      case Some(files) => body(files)
+      case None        => IO.raiseError(new RuntimeError("file-face-unavailable"))
+
+  def sendFile(
+    conversationId: ByteVector,
+    path: String,
+    copy: Boolean,
+    expiryDays: Long,
+    caption: String
+  ): IO[Either[ServiceError, Value]] =
+    withUnlockedEither { running =>
+      (for
+        files        <- IO.fromOption(running.files)(new RuntimeError("file-face-unavailable"))
+        conversation <- running.store.loadConversation(conversationId).flatMap {
+                          case Right(value) => IO.pure(value)
+                          case Left(error)  => IO.raiseError(new RuntimeError(error.code))
+                        }
+        peerDevice   <- running.store.peerDeviceFor(conversation.peerUserPub).flatMap {
+                          case Right(Some(value)) => IO.pure(value)
+                          case _                  => IO.raiseError(new RuntimeError("peer-device-unavailable"))
+                        }
+        prepared     <- files
+                          .prepareSend(
+                            yochat.files.SendRequest(
+                              conversationId,
+                              conversation.peerUserPub,
+                              peerDevice,
+                              java.nio.file.Path.of(path),
+                              copy,
+                              clock.millis() + math.max(1L, math.min(expiryDays, 30L)) * 24L * 60L * 60L * 1000L,
+                              None
+                            )
+                          )
+                          .flatMap {
+                            case Right(value) => IO.pure(value)
+                            case Left(error)  => IO.raiseError(new RuntimeError(s"file:${error.code}"))
+                          }
+        s2b          <- s2bForConversation(running.store, conversationId)
+        messageId    <- running.runtime.sendMessage(
+                          conversationId,
+                          caption,
+                          s2b,
+                          None,
+                          Some(
+                            yochat.core.FileAttachment(
+                              prepared.descriptor,
+                              prepared.insert.meta.sourcePath,
+                              prepared.insert.meta.sourceMtime,
+                              prepared.insert.meta.sourceSize,
+                              Some(prepared.leaves)
+                            )
+                          )
+                        )
+      yield ujson.Obj("messageId" -> messageId, "sendId" -> prepared.descriptor.sendId.toHex)).attempt.map {
+        case Right(value)              => Right(value)
+        case Left(error: RuntimeError) =>
+          error.getMessage match
+            case reason if reason.startsWith("file:") => Left(ServiceError.BadRequest(reason))
+            case "file-face-unavailable"              => Left(ServiceError.BadRequest("file-face-unavailable"))
+            case "peer-device-unavailable"            => Left(ServiceError.BadRequest("peer-device-unavailable"))
+            case reason                               => Left(ServiceError.RuntimeFailed(reason))
+        case Left(_)                   => Left(ServiceError.RuntimeFailed("file-send"))
+      }
+    }
+
+  def revokeFileSend(messageId: Long): IO[Either[ServiceError, Unit]] =
+    withUnlockedEither { running =>
+      withFileService(running) { files =>
+        running.store.loadFileSendByMessage(messageId).flatMap {
+          case Left(error)       => IO.pure(Left(ServiceError.StoreFailed(error.code)))
+          case Right(None)       => IO.pure(Left(ServiceError.NotFound))
+          case Right(Some(send)) =>
+            files.revokeSend(send.peerUserPub, send.peerDevicePub, send.sendId).map(mapFileError)
+        }
+      }
+    }
+
+  def extendFileSend(messageId: Long, expiryDays: Long): IO[Either[ServiceError, Unit]] =
+    withUnlockedEither { running =>
+      withFileService(running) { files =>
+        running.store.loadFileSendByMessage(messageId).flatMap {
+          case Left(error)       => IO.pure(Left(ServiceError.StoreFailed(error.code)))
+          case Right(None)       => IO.pure(Left(ServiceError.NotFound))
+          case Right(Some(send)) =>
+            val expiresAt = clock.millis() + math.max(1L, math.min(expiryDays, 30L)) * 24L * 60L * 60L * 1000L
+            files.extendSend(send.peerUserPub, send.peerDevicePub, send.sendId, expiresAt).map(mapFileError)
+        }
+      }
+    }
+
+  def registerShare(
+    path: String,
+    displayName: Option[String],
+    kind: String,
+    grants: Vector[(String, String)],
+    expiresAt: Option[Long]
+  ): IO[Either[ServiceError, Value]] =
+    withUnlockedEither { running =>
+      withFileService(running) { files =>
+        val kindValue = kind match
+          case "file" => yochat.store.FileShareKind.File
+          case "dir"  => yochat.store.FileShareKind.Directory
+          case _      => yochat.store.FileShareKind.Directory
+        files
+          .registerShare(
+            yochat.files.RegisterShareRequest(
+              path,
+              displayName,
+              kindValue,
+              grants.map { case (scope, id) => yochat.files.ShareGrantInput(scope, id) },
+              expiresAt
+            )
+          )
+          .map(_.left.map(fileError).map(record => ujson.Obj("shareId" -> record.shareId.toHex)))
+      }
+    }
+
+  def saveUpload(bytes: Array[Byte], name: String): IO[Either[ServiceError, Value]] =
+    if bytes.isEmpty then IO.pure(Left(ServiceError.BadRequest("upload-empty")))
+    else
+      IO.blocking {
+        val directory = config.dataDir.resolve("uploads")
+        java.nio.file.Files.createDirectories(directory)
+        val safeName  = yochat.core.DisplayName.sanitize(name)
+        val target    = directory.resolve(s"${yochat.files.FileCrypto.randomBytes(8).toHex}-$safeName")
+        java.nio.file.Files.write(target, bytes)
+        ujson.Obj("path" -> target.toString, "size" -> bytes.length.toLong)
+      }.attempt
+        .map {
+          case Right(value) => Right(value)
+          case Left(_)      => Left(ServiceError.RuntimeFailed("upload"))
+        }
+
+  def fileSharesJson: IO[Either[ServiceError, Value]] =
+    withUnlockedEither { running =>
+      withFileService(running) { files =>
+        files.localShares.map(_.left.map(fileError).map(shares => ujson.Arr(shares.map(shareJson)*)))
+      }
+    }
+
+  def revokeFileShare(shareId: ByteVector): IO[Either[ServiceError, Unit]] =
+    withUnlockedEither { running =>
+      withFileService(running)(files => files.revokeShare(shareId).map(mapFileError))
+    }
+
+  def browseShares(peerUser: ByteVector): IO[Either[ServiceError, Value]] =
+    withUnlockedEither { running =>
+      withFileService(running) { files =>
+        for
+          user   <- yochat.core.Ed25519Public.from(peerUser) match
+                      case Right(value) => IO.pure(value)
+                      case Left(_)      => IO.raiseError(new RuntimeError("peer-user"))
+          device <- running.store.peerDeviceFor(user).flatMap {
+                      case Right(Some(value)) => IO.pure(value)
+                      case _                  => IO.raiseError(new RuntimeError("peer-device-unavailable"))
+                    }
+          result <- files.browseShares(user, device)
+        yield result.left
+          .map(fileError)
+          .map(values =>
+            ujson.Arr(
+              values.map(value =>
+                ujson.Obj(
+                  "shareId"     -> value.shareId,
+                  "displayName" -> value.displayName,
+                  "isDir"       -> value.isDirectory,
+                  "size"        -> value.size.map(size => ujson.Num(size.toDouble)).getOrElse(ujson.Null),
+                  "expiresAt"   -> value.expiresAt.map(value => ujson.Num(value.toDouble)).getOrElse(ujson.Null)
+                )
+              )*
+            )
+          )
+      }
+    }
+
+  def browseDirectory(
+    peerUser: ByteVector,
+    shareId: ByteVector,
+    relative: String,
+    cursor: Option[String]
+  ): IO[Either[ServiceError, Value]] =
+    withUnlockedEither { running =>
+      withFileService(running) { files =>
+        for
+          user   <- yochat.core.Ed25519Public.from(peerUser) match
+                      case Right(value) => IO.pure(value)
+                      case Left(_)      => IO.raiseError(new RuntimeError("peer-user"))
+          device <- running.store.peerDeviceFor(user).flatMap {
+                      case Right(Some(value)) => IO.pure(value)
+                      case _                  => IO.raiseError(new RuntimeError("peer-device-unavailable"))
+                    }
+          result <- files.browseDirectory(user, device, shareId, relative, cursor)
+        yield result.left
+          .map(fileError)
+          .map(view =>
+            ujson.Obj(
+              "entries" -> ujson
+                .Arr(view.entries.map(entry => ujson.Obj("name" -> entry.name, "isDir" -> entry.isDirectory, "size" -> entry.size))*),
+              "next"    -> view.next.map(ujson.Str(_)).getOrElse(ujson.Null),
+              "skipped" -> view.skippedSymlinks
+            )
+          )
+      }
+    }
+
+  def startFileDownload(messageId: Long, downloadId: Option[ByteVector]): IO[Either[ServiceError, Value]] =
+    withUnlockedEither { running =>
+      withFileService(running) { files =>
+        running.store.loadFileSendByMessage(messageId).flatMap {
+          case Left(error)       => IO.pure(Left(ServiceError.StoreFailed(error.code)))
+          case Right(None)       => IO.pure(Left(ServiceError.NotFound))
+          case Right(Some(send)) =>
+            val id         = downloadId.getOrElse(yochat.files.FileCrypto.randomBytes(16))
+            val descriptor = yochat.core.FileDescriptor(
+              send.sendId,
+              send.meta.contentId,
+              send.meta.size,
+              send.meta.chunkSize,
+              send.meta.chunkCount,
+              send.meta.chunkRoot,
+              send.expiresAt,
+              send.peerDevicePub,
+              send.meta.copy,
+              send.meta.displayName
+            )
+            files
+              .startDownloadSend(send.peerUserPub, send.peerDevicePub, descriptor, id)
+              .map(_.left.map(fileError).map(_ => ujson.Obj("downloadId" -> id.toHex)))
+        }
+      }
+    }
+
+  def startShareDownload(
+    peerUser: ByteVector,
+    shareId: ByteVector,
+    relative: String,
+    expectedContentId: Option[ByteVector],
+    downloadId: Option[ByteVector]
+  ): IO[Either[ServiceError, Value]] =
+    withUnlockedEither { running =>
+      withFileService(running) { files =>
+        for
+          user   <- yochat.core.Ed25519Public.from(peerUser) match
+                      case Right(value) => IO.pure(value)
+                      case Left(_)      => IO.raiseError(new RuntimeError("peer-user"))
+          device <- running.store.peerDeviceFor(user).flatMap {
+                      case Right(Some(value)) => IO.pure(value)
+                      case _                  => IO.raiseError(new RuntimeError("peer-device-unavailable"))
+                    }
+          id      = downloadId.getOrElse(yochat.files.FileCrypto.randomBytes(16))
+          result <- files.startDownloadShare(user, device, shareId, relative, expectedContentId, id)
+        yield result.left.map(fileError).map(_ => ujson.Obj("downloadId" -> id.toHex))
+      }
+    }
+
+  def fileDownloadsJson: IO[Either[ServiceError, Value]] =
+    withUnlockedEither { running =>
+      withFileService(running) { files =>
+        files.downloadViews.map(values =>
+          Right(
+            ujson.Arr(
+              values.map(view =>
+                ujson.Obj(
+                  "downloadId"     -> view.downloadId,
+                  "contentId"      -> view.contentId,
+                  "displayName"    -> view.displayName,
+                  "size"           -> view.size,
+                  "receivedChunks" -> view.receivedChunks,
+                  "chunkCount"     -> view.chunkCount,
+                  "bytes"          -> view.bytes,
+                  "state"          -> view.state,
+                  "error"          -> view.error.map(ujson.Str(_)).getOrElse(ujson.Null),
+                  "sources"        -> view.sources,
+                  "path"           -> view.path.map(ujson.Str(_)).getOrElse(ujson.Null)
+                )
+              )*
+            )
+          )
+        )
+      }
+    }
+
+  def cancelFileDownload(downloadId: ByteVector): IO[Either[ServiceError, Unit]] =
+    withUnlockedEither { running =>
+      withFileService(running)(files => files.cancelDownload(downloadId).map(mapFileError))
+    }
+
+  def registerMirror(downloadId: ByteVector): IO[Either[ServiceError, Unit]] =
+    withUnlockedEither { running =>
+      withFileService(running)(files => files.registerMirrorForDownload(downloadId).map(mapFileError))
+    }
+
+  def mirrorConsentsJson: IO[Either[ServiceError, Value]] =
+    withUnlockedEither { running =>
+      withFileService(running) { files =>
+        files.mirrorConsents.map(values =>
+          Right(
+            ujson.Arr(
+              values.map(value =>
+                ujson.Obj(
+                  "id"              -> value.id,
+                  "contentTag"      -> value.contentTag,
+                  "requesterUser"   -> value.requesterUser,
+                  "requesterDevice" -> value.requesterDevice,
+                  "displayName"     -> value.displayName,
+                  "size"            -> value.size
+                )
+              )*
+            )
+          )
+        )
+      }
+    }
+
+  def answerMirrorConsent(id: String, decision: String): IO[Either[ServiceError, Unit]] =
+    withUnlockedEither { running =>
+      withFileService(running)(files => files.answerConsent(id, decision).map(mapFileError))
+    }
+
+  def fileStatsJson: IO[Either[ServiceError, Value]] =
+    withUnlockedEither { running =>
+      withFileService(running) { files =>
+        for
+          stats  <- files.stats
+          active <- files.activeTransfers
+        yield Right(
+          ujson.Obj(
+            "rejected"        -> stats.rejected,
+            "queued"          -> stats.queued,
+            "activeTransfers" -> ujson.Arr(
+              active.map(item =>
+                ujson.Obj(
+                  "transferId"   -> item.transferId,
+                  "peerUser"     -> item.peerUser,
+                  "peerDevice"   -> item.peerDevice,
+                  "bytes"        -> item.bytes,
+                  "rate"         -> item.rate,
+                  "relativePath" -> item.relativePath,
+                  "startedAt"    -> item.startedAt,
+                  "network"      -> "经中继 · 请求方地址不可见"
+                )
+              )*
+            )
+          )
+        )
+      }
+    }
+
+  def transferRecordsJson(
+    contentTag: Option[ByteVector],
+    peerUser: Option[ByteVector],
+    from: Option[Long],
+    to: Option[Long],
+    limit: Int
+  ): IO[Either[ServiceError, Value]] =
+    withUnlockedEither { running =>
+      withFileService(running) { files =>
+        val user = peerUser.flatMap(value => yochat.core.Ed25519Public.from(value).toOption)
+        files
+          .listRecords(contentTag, user, from, to, limit)
+          .map(
+            _.left
+              .map(fileError)
+              .map(records =>
+                ujson.Arr(
+                  records.map(record =>
+                    ujson.Obj(
+                      "id"         -> record.id,
+                      "direction"  -> record.direction.toString,
+                      "kind"       -> record.kind.toString,
+                      "peerUser"   -> record.peerUserPub.bytes.toHex,
+                      "peerDevice" -> record.peerDevicePub.bytes.toHex,
+                      "startedAt"  -> record.startedAt,
+                      "endedAt"    -> record.endedAt.map(value => ujson.Num(value.toDouble)).getOrElse(ujson.Null),
+                      "bytes"      -> record.bytes,
+                      "outcome"    -> record.outcome.toString,
+                      "error"      -> record.errorCode.map(ujson.Str(_)).getOrElse(ujson.Null)
+                    )
+                  )*
+                )
+              )
+          )
+      }
+    }
+
+  def transferSummaryJson(
+    contentTag: Option[ByteVector],
+    peerUser: Option[ByteVector],
+    from: Option[Long],
+    to: Option[Long]
+  ): IO[Either[ServiceError, Value]] =
+    withUnlockedEither { running =>
+      withFileService(running) { files =>
+        val user = peerUser.flatMap(value => yochat.core.Ed25519Public.from(value).toOption)
+        files
+          .summarize(contentTag, user, from, to)
+          .map(
+            _.left
+              .map(fileError)
+              .map(summary =>
+                ujson.Obj(
+                  "downloads"         -> summary.downloads,
+                  "uniqueDownloaders" -> summary.uniqueDownloaders,
+                  "successes"         -> summary.successes,
+                  "uniqueSuccessful"  -> summary.uniqueSuccessful,
+                  "browses"           -> summary.browses,
+                  "uniqueBrowsers"    -> summary.uniqueBrowsers
+                )
+              )
+          )
+      }
+    }
+
+  def deleteTransferRecords(from: Option[Long], to: Option[Long]): IO[Either[ServiceError, Value]] =
+    withUnlockedEither { running =>
+      withFileService(running) { files =>
+        files.deleteRecords(from, to).map(_.left.map(fileError).map(deleted => ujson.Obj("deleted" -> deleted)))
+      }
+    }
+
+  private def shareJson(share: yochat.store.FileShareRecord): Value =
+    ujson.Obj(
+      "shareId"     -> share.shareId.toHex,
+      "displayName" -> share.meta.displayName,
+      "kind"        -> (if share.meta.kind == yochat.store.FileShareKind.Directory then "dir" else "file"),
+      "status"      -> share.status.toString,
+      "size"        -> share.meta.size.map(value => ujson.Num(value.toDouble)).getOrElse(ujson.Null),
+      "expiresAt"   -> share.expiresAt.map(value => ujson.Num(value.toDouble)).getOrElse(ujson.Null)
+    )
+
+  private def fileError(error: yochat.files.FileError): ServiceError =
+    error match
+      case yochat.files.FileError.NotFound => ServiceError.NotFound
+      case _                               => ServiceError.BadRequest(error.code)
+
+  private def mapFileError(value: Either[yochat.files.FileError, Unit]): Either[ServiceError, Unit] =
+    value.left.map(fileError)
+
   private def excerptOf(body: ByteVector): String =
     val text                                                               = new String(body.toArray, java.nio.charset.StandardCharsets.UTF_8)
     val codePoints                                                         = text.codePoints().toArray
@@ -843,7 +1300,10 @@ final class AppService private (
                                            )
                                            .allocated
         (runtimeValue, releaseRuntime) = runtime
-        running                        = Running(store, runtimeValue, relay, pairing, scheduler, releaseRuntime *> releaseRelay *> releaseStore)
+        files                         <- startFileService(store, relay).allocated
+        (filesValue, releaseFiles)     = files
+        running                        =
+          Running(store, runtimeValue, relay, pairing, scheduler, filesValue, releaseRuntime *> releaseFiles *> releaseRelay *> releaseStore)
         result                        <- running.runtime.state.attempt.flatMap {
                                            case Right(_)    => IO.pure(Right(running))
                                            case Left(error) => running.close.as(Left(ServiceError.RuntimeFailed(error.getClass.getSimpleName)))
@@ -851,6 +1311,23 @@ final class AppService private (
       yield result)
         .handleErrorWith(error => releaseRelay *> releaseStore *> IO.pure(Left(ServiceError.RuntimeFailed(error.getClass.getSimpleName))))
     }
+
+  private def startFileService(
+    store: Store,
+    relay: RelayClient
+  ): Resource[IO, Option[yochat.files.FileService]] =
+    if store.identity.role != yochat.store.IdentityRole.Primary then Resource.pure(None)
+    else
+      store.identity.userPrivate match
+        case None              => Resource.pure(None)
+        case Some(userPrivate) =>
+          val identity = yochat.core.app.LocalIdentity(
+            yochat.core.Ed25519KeyPair(userPrivate, store.identity.userPublic),
+            yochat.core.Ed25519KeyPair(store.identity.devicePrivate, store.identity.devicePublic)
+          )
+          yochat.files.FileService
+            .create(store, relay, identity, config.dataDir, clock, _ => IO.delay(hub.publish("files")))
+            .map(Some(_))
 
   private def adopt(running: Running): IO[Either[ServiceError, AppState]] =
     sessionRef.set(Some(running)) *>

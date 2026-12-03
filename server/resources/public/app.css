@@ -2198,3 +2198,44 @@ textarea.text-input.code-text {
   color: var(--muted);
   font-size: 10px;
 }
+
+/* S5 file transfer */
+.file-card {
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 10px;
+  padding: 10px 12px;
+  margin: 6px 0;
+  background: rgba(255, 255, 255, 0.04);
+  max-width: 420px;
+}
+.file-head { display: flex; gap: 10px; align-items: center; }
+.file-icon { font-size: 20px; }
+.file-copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.file-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-meta { font-size: 12px; opacity: 0.68; }
+.file-note { font-size: 11px; opacity: 0.55; margin-top: 6px; }
+.file-note.error { color: #ff8f8f; opacity: 0.9; }
+.file-actions { margin-top: 8px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.file-download { display: flex; gap: 8px; align-items: center; }
+.file-progress { width: 120px; height: 6px; background: rgba(255, 255, 255, 0.12); border-radius: 3px; overflow: hidden; }
+.file-progress-bar { height: 100%; background: #7cc4a5; }
+.attach-button {
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: transparent;
+  color: inherit;
+  border-radius: 8px;
+  padding: 8px 10px;
+  cursor: pointer;
+}
+.files-panel { padding: 24px 32px; overflow: auto; }
+.files-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.files-actions { display: flex; gap: 8px; }
+.files-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 18px; margin-top: 18px; }
+.files-section { border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 12px; padding: 14px 16px; }
+.files-section h2 { margin: 0 0 10px; font-size: 15px; }
+.files-section h3 { margin: 12px 0 6px; font-size: 13px; opacity: 0.8; }
+.files-empty { font-size: 12px; opacity: 0.6; }
+.files-row { display: flex; align-items: center; gap: 10px; padding: 6px 0; border-bottom: 1px solid rgba(255, 255, 255, 0.06); }
+.files-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.files-peer-row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.hidden-file-input { display: none; }

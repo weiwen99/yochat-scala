@@ -4,9 +4,21 @@ import cats.effect.IO
 import scodec.bits.ByteVector
 import ujson.Value
 
-import yochat.core.{Ed25519Public, Key32}
+import yochat.core.{Ed25519Public, FileDescriptor, Key32}
 import yochat.core.s2.{JoinManifest, LogicalKey, ManifestKey, OrderDependency, OrderStamp, SyncStatus}
-import yochat.store.{CompanionMessageRecord, ContactConfirmation, ContactData, ContactState, MessageState, StorageError, Store}
+import yochat.store.{
+  CompanionMessageRecord,
+  ContactConfirmation,
+  ContactData,
+  ContactState,
+  FileDirection,
+  FileSendInsert,
+  FileSendMeta,
+  FileSendStatus,
+  MessageState,
+  StorageError,
+  Store
+}
 import yochat.transport.{RelayClient, RelayPayload}
 
 /** S2-A receiver. It verifies the A1 snapshot, then upserts contacts, conversations and companion messages. */
@@ -244,7 +256,45 @@ final class CompanionSyncService(
                                   )
                                   .flatMap {
                                     case Left(error) => IO.pure(Left(error.code))
-                                    case Right(_)    => IO.pure(Right(()))
+                                    case Right(_)    =>
+                                      val descriptor = json.obj
+                                        .get("file")
+                                        .collect { case ujson.Str(hex) =>
+                                          ByteVector.fromHex(hex).flatMap(raw => FileDescriptor.decode(raw).toOption.map(_._1))
+                                        }
+                                        .flatten
+                                      descriptor match
+                                        case None       => IO.pure(Right(()))
+                                        case Some(file) =>
+                                          store.loadConversation(conv).flatMap {
+                                            case Left(error)         => IO.pure(Left(error.code))
+                                            case Right(conversation) =>
+                                              val insert = FileSendInsert(
+                                                file.sendId,
+                                                conv,
+                                                FileDirection.Inbound,
+                                                conversation.peerUserPub,
+                                                devicePub,
+                                                FileSendStatus.Active,
+                                                file.expiresAt,
+                                                0L,
+                                                createdAt,
+                                                FileSendMeta(
+                                                  file.displayName,
+                                                  file.contentId,
+                                                  file.size,
+                                                  file.chunkSize,
+                                                  file.chunkCount,
+                                                  file.chunkRoot,
+                                                  0L,
+                                                  file.size,
+                                                  None,
+                                                  copy = false
+                                                ),
+                                                None
+                                              )
+                                              store.insertCompanionFileSend(insert, id).map(_.left.map(_.code))
+                                          }
                                   }
                             case _                                    => IO.pure(Left("message-key"))
                         case (None, _, _, _)                                       => IO.pure(Left("sourceId"))

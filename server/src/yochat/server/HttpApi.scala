@@ -510,6 +510,197 @@ final class HttpApi private ():
                 case Left(error)      => completeResult(IO.pure(Left(error)))
                 case Right(sessionId) => completeResult(service.startRekey(sessionId).map(_.map(_ => ujson.Obj("ok" -> true))))
             }
+          } ~
+          pathPrefix("files") {
+            path("upload") {
+              post {
+                optionalHeaderValueByName("X-Yochat-Filename") { rawName =>
+                  entity(as[Array[Byte]]) { bytes =>
+                    completeResult(service.saveUpload(bytes, rawName.getOrElse("upload.bin")))
+                  }
+                }
+              }
+            } ~
+              path("send") {
+                post {
+                  entity(as[String]) { body =>
+                    withObject(body) { json =>
+                      (string(json, "conversationId"), string(json, "path")) match
+                        case (Right(conversationRaw), Right(path)) =>
+                          id(conversationRaw) match
+                            case Left(error)           => IO.pure(Left(error))
+                            case Right(conversationId) =>
+                              val copy       = optional(json, "copy")(bool).map(_.getOrElse(false)).getOrElse(false)
+                              val expiryDays = optional(json, "expiryDays")(long).map(_.getOrElse(7L)).getOrElse(7L)
+                              val caption    = optionalField(json, "caption").getOrElse("")
+                              service.sendFile(conversationId, path, copy, expiryDays, caption)
+                        case _                                     => IO.pure(Left(ServiceError.BadRequest("send")))
+                    }
+                  }
+                }
+              } ~
+              path("messages" / LongNumber / "revoke") { messageId =>
+                post(completeResult(service.revokeFileSend(messageId).map(_.map(_ => ujson.Obj("ok" -> true)))))
+              } ~
+              path("messages" / LongNumber / "extend") { messageId =>
+                post {
+                  entity(as[String]) { body =>
+                    withObject(body) { json =>
+                      optional(json, "expiryDays")(long).map(_.getOrElse(7L)).toOption match
+                        case None       => IO.pure(Left(ServiceError.BadRequest("expiryDays")))
+                        case Some(days) => service.extendFileSend(messageId, days).map(_.map(_ => ujson.Obj("ok" -> true)))
+                    }
+                  }
+                }
+              } ~
+              path("shares") {
+                get(completeResult(service.fileSharesJson)) ~
+                  post {
+                    entity(as[String]) { body =>
+                      withObject(body) { json =>
+                        (string(json, "path"), optionalField(json, "displayName")) match
+                          case (Right(path), displayName) =>
+                            val kind      = optionalField(json, "kind").getOrElse("dir")
+                            val grants    = field(json, "grants") match
+                              case Some(ujson.Arr(items)) =>
+                                items.toVector.flatMap(item =>
+                                  (
+                                    item.obj.get("scope").collect { case ujson.Str(value) => value },
+                                    item.obj.get("id").collect { case ujson.Str(value) => value }
+                                  ) match
+                                    case (Some(scope), Some(grantId)) => Some((scope, grantId))
+                                    case _                            => None
+                                )
+                              case _                      => Vector.empty
+                            val expiresAt = optional(json, "expiresAt")(long).toOption.flatten
+                            service.registerShare(path, displayName, kind, grants, expiresAt)
+                          case (Left(error), _)           => IO.pure(Left(error))
+                      }
+                    }
+                  }
+              } ~
+              path("shares" / Segment / "revoke") { shareRaw =>
+                post {
+                  id(shareRaw) match
+                    case Left(error)    => completeResult(IO.pure(Left(error)))
+                    case Right(shareId) => completeResult(service.revokeFileShare(shareId).map(_.map(_ => ujson.Obj("ok" -> true))))
+                }
+              } ~
+              path("browse" / Segment) { peerRaw =>
+                get {
+                  id(peerRaw) match
+                    case Left(error) => completeResult(IO.pure(Left(error)))
+                    case Right(peer) => completeResult(service.browseShares(peer))
+                }
+              } ~
+              path("browse" / Segment / Segment) { (peerRaw, shareRaw) =>
+                get {
+                  (id(peerRaw), id(shareRaw)) match
+                    case (Left(error), _)              => completeResult(IO.pure(Left(error)))
+                    case (_, Left(error))              => completeResult(IO.pure(Left(error)))
+                    case (Right(peer), Right(shareId)) =>
+                      parameter("path".?, "cursor".?) { (path, cursor) =>
+                        completeResult(service.browseDirectory(peer, shareId, path.getOrElse(""), cursor.filter(_.nonEmpty)))
+                      }
+                }
+              } ~
+              path("downloads") {
+                get(completeResult(service.fileDownloadsJson)) ~
+                  post {
+                    entity(as[String]) { body =>
+                      withObject(body) { json =>
+                        (optional(json, "messageId")(long), optionalField(json, "peerUser"), optionalField(json, "shareId")) match
+                          case (Right(Some(messageId)), _, _)     =>
+                            service.startFileDownload(messageId, optionalField(json, "downloadId").flatMap(value => ByteVector.fromHex(value)))
+                          case (_, Some(peerRaw), Some(shareRaw)) =>
+                            (id(peerRaw), id(shareRaw)) match
+                              case (Right(peer), Right(shareId)) =>
+                                val relative = optionalField(json, "path").getOrElse("")
+                                val expected = optionalField(json, "expectedContentId").flatMap(value => ByteVector.fromHex(value))
+                                service.startShareDownload(
+                                  peer,
+                                  shareId,
+                                  relative,
+                                  expected,
+                                  optionalField(json, "downloadId").flatMap(value => ByteVector.fromHex(value))
+                                )
+                              case _                             => IO.pure(Left(ServiceError.BadRequest("download")))
+                          case _                                  => IO.pure(Left(ServiceError.BadRequest("download")))
+                      }
+                    }
+                  }
+              } ~
+              path("downloads" / Segment / "cancel") { downloadRaw =>
+                post {
+                  ByteVector.fromHex(downloadRaw) match
+                    case Some(value) if value.size == 16L =>
+                      completeResult(service.cancelFileDownload(value).map(_.map(_ => ujson.Obj("ok" -> true))))
+                    case _                                => completeResult(IO.pure(Left(ServiceError.BadRequest("download-id"))))
+                }
+              } ~
+              path("mirrors" / Segment / "register") { downloadRaw =>
+                post {
+                  ByteVector.fromHex(downloadRaw) match
+                    case Some(value) if value.size == 16L =>
+                      completeResult(service.registerMirror(value).map(_.map(_ => ujson.Obj("ok" -> true))))
+                    case _                                => completeResult(IO.pure(Left(ServiceError.BadRequest("download-id"))))
+                }
+              } ~
+              path("consents") {
+                get(completeResult(service.mirrorConsentsJson))
+              } ~
+              path("consents" / Segment) { idRaw =>
+                post {
+                  entity(as[String]) { body =>
+                    withObject(body) { json =>
+                      string(json, "decision") match
+                        case Right(decision) => service.answerMirrorConsent(idRaw, decision).map(_.map(_ => ujson.Obj("ok" -> true)))
+                        case Left(error)     => IO.pure(Left(error))
+                    }
+                  }
+                }
+              } ~
+              path("stats") {
+                get(completeResult(service.fileStatsJson))
+              } ~
+              path("records") {
+                get {
+                  parameters("contentTag".?, "peerUser".?, "from".?, "to".?, "limit".?) { (content, peer, from, to, limit) =>
+                    completeResult(
+                      service.transferRecordsJson(
+                        content.flatMap(ByteVector.fromHex(_)),
+                        peer.flatMap(ByteVector.fromHex(_)),
+                        from.flatMap(_.toLongOption),
+                        to.flatMap(_.toLongOption),
+                        limit.flatMap(_.toIntOption).getOrElse(200)
+                      )
+                    )
+                  }
+                } ~
+                  post {
+                    entity(as[String]) { body =>
+                      withObject(body) { json =>
+                        val from = optional(json, "from")(long).toOption.flatten
+                        val to   = optional(json, "to")(long).toOption.flatten
+                        service.deleteTransferRecords(from, to)
+                      }
+                    }
+                  }
+              } ~
+              path("summary") {
+                get {
+                  parameters("contentTag".?, "peerUser".?, "from".?, "to".?) { (content, peer, from, to) =>
+                    completeResult(
+                      service.transferSummaryJson(
+                        content.flatMap(ByteVector.fromHex(_)),
+                        peer.flatMap(ByteVector.fromHex(_)),
+                        from.flatMap(_.toLongOption),
+                        to.flatMap(_.toLongOption)
+                      )
+                    )
+                  }
+                }
+              }
           }
       } ~
         pathEndOrSingleSlash {
@@ -600,6 +791,7 @@ final class HttpApi private ():
   private def long(json: Value, name: String): Either[ServiceError, Long] =
     field(json, name) match
       case Some(ujson.Num(value)) if value.isWhole => Right(value.toLong)
+      case Some(ujson.Str(value))                  => value.toLongOption.toRight(ServiceError.BadRequest(name))
       case _                                       => Left(ServiceError.BadRequest(name))
 
   private def deletionRequest(json: Value, confirm: Boolean, service: AppService): IO[Either[ServiceError, Value]] =

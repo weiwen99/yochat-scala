@@ -88,12 +88,15 @@ object CompanionView:
     for
       messages <- store.listCompanionMessages(conversationId, limit)
       orders   <- store.listMessageOrders(conversationId)
+      files    <- store.listFileSendsForConversation(conversationId)
       manifest <- loadManifest(store)
-    yield (messages, orders) match
-      case (Left(error), _)                    => Left(error)
-      case (_, Left(error))                    => Left(error)
-      case (Right(values), Right(orderValues)) =>
+    yield (messages, orders, files) match
+      case (Left(error), _, _)                                    => Left(error)
+      case (_, Left(error), _)                                    => Left(error)
+      case (_, _, Left(error))                                    => Left(error)
+      case (Right(values), Right(orderValues), Right(fileValues)) =>
         val ordered = sortMessages(values, orderValues.toMap, manifest)
+        val fileMap = fileValues.map(send => send.messageId -> send).toMap
         Right(
           ujson.Arr(
             ordered.map(message =>
@@ -104,7 +107,23 @@ object CompanionView:
                 "body"           -> message.body.decodeUtf8.getOrElse(""),
                 "state"          -> stateName(message.state),
                 "createdAt"      -> message.createdAt,
-                "seq"            -> message.seq
+                "seq"            -> message.seq,
+                "file"           -> fileMap
+                  .get(message.sourceId)
+                  .map { send =>
+                    ujson.Obj(
+                      "sendId"      -> send.sendId.toHex,
+                      "displayName" -> send.meta.displayName,
+                      "size"        -> send.meta.size,
+                      "expiresAt"   -> send.expiresAt,
+                      "revision"    -> send.revision,
+                      "status"      -> send.status.toString,
+                      "copy"        -> send.meta.copy,
+                      "direction"   -> send.direction.toString,
+                      "readOnly"    -> true
+                    )
+                  }
+                  .getOrElse(ujson.Null)
               )
             )*
           )
