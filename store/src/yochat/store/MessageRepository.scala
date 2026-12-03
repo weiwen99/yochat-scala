@@ -1,6 +1,7 @@
 package yochat.store
 
 import cats.effect.IO
+import cats.syntax.all.*
 import org.typelevel.doobie.*
 import org.typelevel.doobie.free.connection as FC
 import org.typelevel.doobie.implicits.*
@@ -43,7 +44,8 @@ private[store] object MessageRepository:
     wire: ByteVector,
     messageState: MessageState,
     attempts: Int = 0,
-    order: Option[OrderStamp] = None
+    order: Option[OrderStamp] = None,
+    file: Option[FileSendInsert] = None
   ): IO[Either[StorageError, AppendResult]] =
     append(
       runtime,
@@ -59,7 +61,8 @@ private[store] object MessageRepository:
       messageState,
       attempts,
       Vector.empty,
-      order
+      order,
+      file
     )
 
   def appendInboundAndRetire(
@@ -74,7 +77,8 @@ private[store] object MessageRepository:
     body: ByteVector,
     wire: ByteVector,
     retired: Vector[(SessionId, CutoverRole, CutoverEvidence)],
-    order: Option[OrderStamp] = None
+    order: Option[OrderStamp] = None,
+    file: Option[FileSendInsert] = None
   ): IO[Either[StorageError, AppendResult]] =
     append(
       runtime,
@@ -90,7 +94,8 @@ private[store] object MessageRepository:
       MessageState.Received,
       0,
       retired,
-      order
+      order,
+      file
     )
 
   def appendInbound(
@@ -104,7 +109,8 @@ private[store] object MessageRepository:
     seq: Long,
     body: ByteVector,
     wire: ByteVector,
-    order: Option[OrderStamp] = None
+    order: Option[OrderStamp] = None,
+    file: Option[FileSendInsert] = None
   ): IO[Either[StorageError, AppendResult]] =
     append(
       runtime,
@@ -120,7 +126,8 @@ private[store] object MessageRepository:
       MessageState.Received,
       0,
       Vector.empty,
-      order
+      order,
+      file
     )
 
   private def append(
@@ -137,7 +144,8 @@ private[store] object MessageRepository:
     messageState: MessageState,
     attempts: Int,
     retired: Vector[(SessionId, CutoverRole, CutoverEvidence)],
-    order: Option[OrderStamp]
+    order: Option[OrderStamp],
+    file: Option[FileSendInsert]
   ): IO[Either[StorageError, AppendResult]] =
     runtime.now.flatMap { now =>
       runtime.run {
@@ -185,6 +193,9 @@ private[store] object MessageRepository:
           _          <- retired.foldLeft(FC.unit) { case (acc, (sessionId, role, evidence)) =>
                           acc.flatMap(_ => SessionRepository.retireProgram(runtime, sessionId, lock, role, evidence))
                         }
+          _          <- file match
+                          case None        => FC.unit
+                          case Some(value) => FileRepository.insertForMessage(runtime, value, messageId).void
         yield AppendResult(
           SessionRecord(state, prepared.nextVersion, lock, now),
           MessageRecord(messageId, conversationId, state.sessionId, authorPub, devicePub, seq, body, wire, messageState, now, attempts, order)
@@ -670,6 +681,12 @@ private[store] object MessageRepository:
                                   |WHERE id = ${row.id} AND state <> ${MessageState.code(MessageState.Deleted)}""".stripMargin.update.run
                            _          <- Sql.changed(changed)
                            _          <- MessageQuoteRepository.clearTargetProgram(runtime, row.conversationId, row.device.bytes, row.seq)
+                           _          <-
+                             if propagate then
+                               sql"""UPDATE file_sends SET status = ${FileSendStatus.code(FileSendStatus.Revoked)},
+                                    |  revision = revision + 1
+                                    |WHERE message_id = ${row.id} AND direction = ${FileDirection.code(FileDirection.Outbound)}""".stripMargin.update.run
+                             else FC.unit
                          yield
                            val undelivered =
                              if row.state == MessageState.Pending || row.state == MessageState.Sent then total.undelivered :+ row.id

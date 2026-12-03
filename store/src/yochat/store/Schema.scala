@@ -4,11 +4,11 @@ import org.typelevel.doobie.*
 import org.typelevel.doobie.free.connection as FC
 import org.typelevel.doobie.implicits.*
 
-/** Schema v6: S1/S2-A/B1 plus B2 fanout keys, logical-key dedupe, per-device delivery receipts and the S3-A blocked-peer table.
+/** Schema v8: S1–S4 plus the S5 file-transfer tables (ADR-0017 §5).
   */
 private[store] object Schema:
 
-  val Version: Long = 7L
+  val Version: Long = 8L
 
   private val BaseTables = Vector("meta", "sessions", "messages", "contacts", "invitations", "conversations")
   private val V3Tables   = BaseTables ++ Vector("devices", "device_sync", "companion_messages")
@@ -16,6 +16,18 @@ private[store] object Schema:
   private val V5Tables   = V4Tables ++ Vector("delivery_receipts", "message_order")
   private val V6Tables   = V5Tables :+ "blocked_peers"
   private val V7Tables   = V6Tables ++ Vector("message_quotes", "companion_deletions", "contact_groups", "contact_group_members")
+
+  private val V8Tables =
+    V7Tables ++ Vector(
+      "file_sends",
+      "file_shares",
+      "file_share_grants",
+      "transfer_records",
+      "transfer_progress",
+      "mirror_contents",
+      "mirror_registrations",
+      "mirror_consents"
+    )
 
   def initialize: ConnectionIO[Unit] =
     for
@@ -73,6 +85,7 @@ private[store] object Schema:
       _ <- createV5Tables
       _ <- createV6Tables
       _ <- createV7Tables
+      _ <- createV8Tables
       _ <- sql"CREATE INDEX messages_conversation_order ON messages(conversation_id, author_pub, seq)".update.run
       _ <- sql"CREATE INDEX IF NOT EXISTS sessions_peer_user_id ON sessions(peer_user_pub, id)".update.run
       _ <- sql"CREATE INDEX messages_sync_seq ON messages(sync_seq)".update.run
@@ -90,7 +103,8 @@ private[store] object Schema:
                    case Some(4L) => v4TablesPresent.flatMap(_ => migrateFromFour)
                    case Some(5L) => v5TablesPresent.flatMap(_ => migrateFromFive)
                    case Some(6L) => v6TablesPresent.flatMap(_ => migrateFromSix)
-                   case Some(7L) => v7TablesPresent
+                   case Some(7L) => v7TablesPresent.flatMap(_ => migrateFromSeven)
+                   case Some(8L) => v8TablesPresent
                    case Some(_)  => abort(StorageError.UnsupportedSchema)
                    case None     => abort(StorageError.UnsupportedSchema)
       lock    <- sql"SELECT value FROM meta WHERE key = 'lock-generation'".query[Long].option
@@ -113,7 +127,7 @@ private[store] object Schema:
       _ <- createV6Tables
       _ <- sql"ALTER TABLE messages ADD COLUMN sync_seq INTEGER NOT NULL DEFAULT 0".update.run
       _ <- sql"CREATE INDEX messages_sync_seq ON messages(sync_seq)".update.run
-      _ <- writeMeta("schema_version", Version)
+      _ <- migrateFromSix
     yield ()
 
   private def createV3Tables: ConnectionIO[Unit] =
@@ -193,7 +207,7 @@ private[store] object Schema:
       _ <- createV6Tables
       _ <-
         sql"CREATE UNIQUE INDEX IF NOT EXISTS companion_messages_logical_key ON companion_messages(logical_key) WHERE logical_key IS NOT NULL".update.run
-      _ <- writeMeta("schema_version", Version)
+      _ <- migrateFromSix
     yield ()
 
   private def addColumnIfMissing(table: String, column: String, alter: => ConnectionIO[Unit]): ConnectionIO[Unit] =
@@ -210,7 +224,7 @@ private[store] object Schema:
   private def migrateFromFive: ConnectionIO[Unit] =
     for
       _ <- createV6Tables
-      _ <- writeMeta("schema_version", Version)
+      _ <- migrateFromSix
     yield ()
 
   private def v6TablesPresent: ConnectionIO[Unit] =
@@ -221,13 +235,119 @@ private[store] object Schema:
   private def migrateFromSix: ConnectionIO[Unit] =
     for
       _ <- createV7Tables
-      _ <- writeMeta("schema_version", Version)
+      _ <- migrateFromSeven
     yield ()
 
   private def v7TablesPresent: ConnectionIO[Unit] =
     requiredTableCount(V7Tables).flatMap { count =>
       if count == V7Tables.size.toLong then FC.unit else abort(StorageError.UnsupportedSchema)
     }
+
+  private def migrateFromSeven: ConnectionIO[Unit] =
+    for
+      _ <- createV8Tables
+      _ <- writeMeta("schema_version", Version)
+    yield ()
+
+  private def v8TablesPresent: ConnectionIO[Unit] =
+    requiredTableCount(V8Tables).flatMap { count =>
+      if count == V8Tables.size.toLong then FC.unit else abort(StorageError.UnsupportedSchema)
+    }
+
+  private def createV8Tables: ConnectionIO[Unit] =
+    for
+      _ <- sql"""CREATE TABLE IF NOT EXISTS file_sends (
+                 |  send_id BLOB NOT NULL,
+                 |  message_id INTEGER NOT NULL,
+                 |  conversation_id BLOB NOT NULL,
+                 |  direction INTEGER NOT NULL,
+                 |  peer_user_pub BLOB NOT NULL,
+                 |  peer_device_pub BLOB NOT NULL,
+                 |  status INTEGER NOT NULL,
+                 |  expires_at INTEGER NOT NULL,
+                 |  revision INTEGER NOT NULL,
+                 |  created_at INTEGER NOT NULL,
+                 |  updated_at INTEGER NOT NULL,
+                 |  content_tag BLOB NOT NULL,
+                 |  sealed_meta BLOB NOT NULL,
+                 |  sealed_chunk_hashes BLOB,
+                 |  PRIMARY KEY (direction, peer_device_pub, send_id)
+                 |)""".stripMargin.update.run
+      _ <- sql"CREATE INDEX IF NOT EXISTS file_sends_message ON file_sends(message_id)".update.run
+      _ <- sql"CREATE INDEX IF NOT EXISTS file_sends_content ON file_sends(content_tag, direction)".update.run
+      _ <- sql"""CREATE TABLE IF NOT EXISTS file_shares (
+                 |  share_id BLOB PRIMARY KEY NOT NULL,
+                 |  device_pub BLOB NOT NULL,
+                 |  status INTEGER NOT NULL,
+                 |  expires_at INTEGER,
+                 |  created_at INTEGER NOT NULL,
+                 |  updated_at INTEGER NOT NULL,
+                 |  sealed_meta BLOB NOT NULL
+                 |)""".stripMargin.update.run
+      _ <- sql"CREATE INDEX IF NOT EXISTS file_shares_device ON file_shares(device_pub, status)".update.run
+      _ <- sql"""CREATE TABLE IF NOT EXISTS file_share_grants (
+                 |  share_id BLOB NOT NULL,
+                 |  scope_kind INTEGER NOT NULL,
+                 |  scope_id BLOB NOT NULL,
+                 |  PRIMARY KEY (share_id, scope_kind, scope_id)
+                 |)""".stripMargin.update.run
+      _ <- sql"CREATE INDEX IF NOT EXISTS file_share_grants_scope ON file_share_grants(scope_kind, scope_id)".update.run
+      _ <- sql"""CREATE TABLE IF NOT EXISTS transfer_records (
+                 |  id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 |  download_id BLOB,
+                 |  direction INTEGER NOT NULL,
+                 |  kind INTEGER NOT NULL,
+                 |  content_tag BLOB,
+                 |  peer_user_pub BLOB NOT NULL,
+                 |  peer_device_pub BLOB NOT NULL,
+                 |  started_at INTEGER NOT NULL,
+                 |  ended_at INTEGER,
+                 |  bytes INTEGER NOT NULL DEFAULT 0,
+                 |  outcome INTEGER NOT NULL,
+                 |  error_code TEXT
+                 |)""".stripMargin.update.run
+      _ <- sql"CREATE INDEX IF NOT EXISTS transfer_records_content ON transfer_records(content_tag, started_at)".update.run
+      _ <- sql"CREATE INDEX IF NOT EXISTS transfer_records_peer ON transfer_records(peer_user_pub, started_at)".update.run
+      _ <- sql"CREATE INDEX IF NOT EXISTS transfer_records_started ON transfer_records(started_at)".update.run
+      _ <- sql"CREATE INDEX IF NOT EXISTS transfer_records_download ON transfer_records(download_id, peer_device_pub)".update.run
+      _ <- sql"""CREATE TABLE IF NOT EXISTS transfer_progress (
+                 |  download_id BLOB PRIMARY KEY NOT NULL,
+                 |  content_tag BLOB NOT NULL,
+                 |  received_bitmap BLOB NOT NULL,
+                 |  updated_at INTEGER NOT NULL,
+                 |  sealed_temp BLOB NOT NULL
+                 |)""".stripMargin.update.run
+      _ <- sql"""CREATE TABLE IF NOT EXISTS mirror_contents (
+                 |  content_tag BLOB NOT NULL,
+                 |  mirror_device_pub BLOB NOT NULL,
+                 |  source_device_pub BLOB NOT NULL,
+                 |  status INTEGER NOT NULL,
+                 |  created_at INTEGER NOT NULL,
+                 |  updated_at INTEGER NOT NULL,
+                 |  sealed_meta BLOB NOT NULL,
+                 |  PRIMARY KEY (content_tag, mirror_device_pub, source_device_pub)
+                 |)""".stripMargin.update.run
+      _ <- sql"CREATE INDEX IF NOT EXISTS mirror_contents_status ON mirror_contents(mirror_device_pub, status)".update.run
+      _ <- sql"""CREATE TABLE IF NOT EXISTS mirror_registrations (
+                 |  content_tag BLOB NOT NULL,
+                 |  mirror_device_pub BLOB NOT NULL,
+                 |  source_device_pub BLOB NOT NULL,
+                 |  decision INTEGER NOT NULL,
+                 |  updated_at INTEGER NOT NULL,
+                 |  PRIMARY KEY (content_tag, mirror_device_pub, source_device_pub)
+                 |)""".stripMargin.update.run
+      _ <-
+        sql"CREATE INDEX IF NOT EXISTS mirror_registrations_source ON mirror_registrations(source_device_pub, content_tag, decision)".update.run
+      _ <- sql"""CREATE TABLE IF NOT EXISTS mirror_consents (
+                 |  content_tag BLOB NOT NULL,
+                 |  mirror_device_pub BLOB NOT NULL,
+                 |  requester_user_pub BLOB NOT NULL,
+                 |  requester_device_pub BLOB NOT NULL,
+                 |  decision INTEGER NOT NULL,
+                 |  updated_at INTEGER NOT NULL,
+                 |  PRIMARY KEY (content_tag, mirror_device_pub, requester_user_pub, requester_device_pub)
+                 |)""".stripMargin.update.run
+    yield ()
 
   private def createV7Tables: ConnectionIO[Unit] =
     for

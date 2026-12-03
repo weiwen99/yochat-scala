@@ -251,3 +251,311 @@ object SearchLimits:
   val Scan: Int      = 5_000
   val Results: Int   = 50
   val MaxNeedle: Int = 200
+
+enum FileDirection:
+  case Outbound, Inbound
+
+object FileDirection:
+
+  def code(value: FileDirection): Int = value match
+    case FileDirection.Outbound => 1
+    case FileDirection.Inbound  => 2
+
+  def fromCode(value: Int): Either[StorageError, FileDirection] = value match
+    case 1 => Right(FileDirection.Outbound)
+    case 2 => Right(FileDirection.Inbound)
+    case _ => Left(StorageError.InvalidEnvelope)
+
+enum FileSendStatus:
+  case Active, Revoked, Expired
+
+object FileSendStatus:
+
+  def code(value: FileSendStatus): Int = value match
+    case FileSendStatus.Active  => 1
+    case FileSendStatus.Revoked => 2
+    case FileSendStatus.Expired => 3
+
+  def fromCode(value: Int): Either[StorageError, FileSendStatus] = value match
+    case 1 => Right(FileSendStatus.Active)
+    case 2 => Right(FileSendStatus.Revoked)
+    case 3 => Right(FileSendStatus.Expired)
+    case _ => Left(StorageError.InvalidEnvelope)
+
+final case class FileSendMeta(
+  displayName: String,
+  contentId: ByteVector,
+  size: Long,
+  chunkSize: Int,
+  chunkCount: Int,
+  chunkRoot: ByteVector,
+  sourceMtime: Long,
+  sourceSize: Long,
+  sourcePath: Option[String],
+  copy: Boolean
+):
+  override def toString: String = s"FileSendMeta(size=$size, chunks=$chunkCount, copy=$copy)"
+
+final case class FileSendInsert(
+  sendId: ByteVector,
+  conversationId: ByteVector,
+  direction: FileDirection,
+  peerUserPub: Ed25519Public,
+  peerDevicePub: Ed25519Public,
+  status: FileSendStatus,
+  expiresAt: Long,
+  revision: Long,
+  createdAt: Long,
+  meta: FileSendMeta,
+  leaves: Option[Vector[ByteVector]]
+)
+
+final case class FileSendRecord(
+  sendId: ByteVector,
+  messageId: Long,
+  conversationId: ByteVector,
+  direction: FileDirection,
+  peerUserPub: Ed25519Public,
+  peerDevicePub: Ed25519Public,
+  status: FileSendStatus,
+  expiresAt: Long,
+  revision: Long,
+  createdAt: Long,
+  updatedAt: Long,
+  contentTag: ByteVector,
+  meta: FileSendMeta,
+  leaves: Option[Vector[ByteVector]]
+):
+  override def toString: String = s"FileSendRecord(direction=$direction, status=$status, revision=$revision)"
+
+enum FileShareKind:
+  case File, Directory
+
+object FileShareKind:
+
+  def code(value: FileShareKind): Int = value match
+    case FileShareKind.File      => 1
+    case FileShareKind.Directory => 2
+
+  def fromCode(value: Int): Either[StorageError, FileShareKind] = value match
+    case 1 => Right(FileShareKind.File)
+    case 2 => Right(FileShareKind.Directory)
+    case _ => Left(StorageError.InvalidEnvelope)
+
+enum FileShareStatus:
+  case Active, Revoked, Expired
+
+object FileShareStatus:
+
+  def code(value: FileShareStatus): Int = value match
+    case FileShareStatus.Active  => 1
+    case FileShareStatus.Revoked => 2
+    case FileShareStatus.Expired => 3
+
+  def fromCode(value: Int): Either[StorageError, FileShareStatus] = value match
+    case 1 => Right(FileShareStatus.Active)
+    case 2 => Right(FileShareStatus.Revoked)
+    case 3 => Right(FileShareStatus.Expired)
+    case _ => Left(StorageError.InvalidEnvelope)
+
+final case class FileShareMeta(
+  rootPath: String,
+  displayName: String,
+  kind: FileShareKind,
+  contentId: Option[ByteVector],
+  size: Option[Long]
+):
+  override def toString: String = s"FileShareMeta(kind=$kind, nameBytes=${displayName.length})"
+
+final case class FileShareRecord(
+  shareId: ByteVector,
+  devicePub: Ed25519Public,
+  status: FileShareStatus,
+  expiresAt: Option[Long],
+  createdAt: Long,
+  updatedAt: Long,
+  meta: FileShareMeta
+):
+  override def toString: String = s"FileShareRecord(share=${shareId.toHex.take(8)}, status=$status)"
+
+enum GrantScope:
+  case All, Group, Contact
+
+object GrantScope:
+
+  def code(value: GrantScope): Int = value match
+    case GrantScope.All     => 1
+    case GrantScope.Group   => 2
+    case GrantScope.Contact => 3
+
+  def fromCode(value: Int): Either[StorageError, GrantScope] = value match
+    case 1 => Right(GrantScope.All)
+    case 2 => Right(GrantScope.Group)
+    case 3 => Right(GrantScope.Contact)
+    case _ => Left(StorageError.InvalidEnvelope)
+
+final case class FileShareGrant(scope: GrantScope, scopeId: ByteVector)
+
+enum TransferDirection:
+  case Provider, Requester
+
+object TransferDirection:
+
+  def code(value: TransferDirection): Int = value match
+    case TransferDirection.Provider  => 1
+    case TransferDirection.Requester => 2
+
+  def fromCode(value: Int): Either[StorageError, TransferDirection] = value match
+    case 1 => Right(TransferDirection.Provider)
+    case 2 => Right(TransferDirection.Requester)
+    case _ => Left(StorageError.InvalidEnvelope)
+
+enum TransferKind:
+  case Download, Browse
+
+object TransferKind:
+
+  def code(value: TransferKind): Int = value match
+    case TransferKind.Download => 1
+    case TransferKind.Browse   => 2
+
+  def fromCode(value: Int): Either[StorageError, TransferKind] = value match
+    case 1 => Right(TransferKind.Download)
+    case 2 => Right(TransferKind.Browse)
+    case _ => Left(StorageError.InvalidEnvelope)
+
+enum TransferOutcome:
+  case Started, Success, Failed, Cancelled
+
+object TransferOutcome:
+
+  def code(value: TransferOutcome): Int = value match
+    case TransferOutcome.Started   => 1
+    case TransferOutcome.Success   => 2
+    case TransferOutcome.Failed    => 3
+    case TransferOutcome.Cancelled => 4
+
+  def fromCode(value: Int): Either[StorageError, TransferOutcome] = value match
+    case 1 => Right(TransferOutcome.Started)
+    case 2 => Right(TransferOutcome.Success)
+    case 3 => Right(TransferOutcome.Failed)
+    case 4 => Right(TransferOutcome.Cancelled)
+    case _ => Left(StorageError.InvalidEnvelope)
+
+final case class TransferRecord(
+  id: Long,
+  downloadId: Option[ByteVector],
+  direction: TransferDirection,
+  kind: TransferKind,
+  contentTag: Option[ByteVector],
+  peerUserPub: Ed25519Public,
+  peerDevicePub: Ed25519Public,
+  startedAt: Long,
+  endedAt: Option[Long],
+  bytes: Long,
+  outcome: TransferOutcome,
+  errorCode: Option[String]
+):
+  override def toString: String = s"TransferRecord(id=$id, kind=$kind, outcome=$outcome)"
+
+final case class TransferSummary(
+  downloads: Long,
+  uniqueDownloaders: Long,
+  successes: Long,
+  uniqueSuccessful: Long,
+  browses: Long,
+  uniqueBrowsers: Long
+):
+  override def toString: String = s"TransferSummary(downloads=$downloads, successes=$successes, browses=$browses)"
+
+final case class TransferProgressRecord(
+  downloadId: ByteVector,
+  contentTag: ByteVector,
+  receivedBitmap: ByteVector,
+  updatedAt: Long,
+  tempPath: String
+):
+  override def toString: String = s"TransferProgressRecord(download=${downloadId.toHex.take(8)}, bytes=${receivedBitmap.size})"
+
+enum MirrorContentStatus:
+  case Active, Revoked, Missing
+
+object MirrorContentStatus:
+
+  def code(value: MirrorContentStatus): Int = value match
+    case MirrorContentStatus.Active  => 1
+    case MirrorContentStatus.Revoked => 2
+    case MirrorContentStatus.Missing => 3
+
+  def fromCode(value: Int): Either[StorageError, MirrorContentStatus] = value match
+    case 1 => Right(MirrorContentStatus.Active)
+    case 2 => Right(MirrorContentStatus.Revoked)
+    case 3 => Right(MirrorContentStatus.Missing)
+    case _ => Left(StorageError.InvalidEnvelope)
+
+final case class MirrorContentMeta(
+  contentId: ByteVector,
+  path: String,
+  displayName: String,
+  size: Long,
+  chunkRoot: ByteVector
+):
+  override def toString: String = s"MirrorContentMeta(size=$size, nameBytes=${displayName.length})"
+
+final case class MirrorContentRecord(
+  contentTag: ByteVector,
+  mirrorDevicePub: Ed25519Public,
+  sourceDevicePub: Ed25519Public,
+  status: MirrorContentStatus,
+  createdAt: Long,
+  updatedAt: Long,
+  meta: MirrorContentMeta
+):
+  override def toString: String = s"MirrorContentRecord(status=$status)"
+
+enum MirrorDecision:
+  case Registered, Revoked
+
+object MirrorDecision:
+
+  def code(value: MirrorDecision): Int = value match
+    case MirrorDecision.Registered => 1
+    case MirrorDecision.Revoked    => 2
+
+  def fromCode(value: Int): Either[StorageError, MirrorDecision] = value match
+    case 1 => Right(MirrorDecision.Registered)
+    case 2 => Right(MirrorDecision.Revoked)
+    case _ => Left(StorageError.InvalidEnvelope)
+
+final case class MirrorRegistrationRecord(
+  contentTag: ByteVector,
+  mirrorDevicePub: Ed25519Public,
+  sourceDevicePub: Ed25519Public,
+  decision: MirrorDecision,
+  updatedAt: Long
+)
+
+enum MirrorConsentDecision:
+  case Once, Always, Deny
+
+object MirrorConsentDecision:
+
+  def code(value: MirrorConsentDecision): Int = value match
+    case MirrorConsentDecision.Once   => 1
+    case MirrorConsentDecision.Always => 2
+    case MirrorConsentDecision.Deny   => 3
+
+  def fromCode(value: Int): Either[StorageError, MirrorConsentDecision] = value match
+    case 1 => Right(MirrorConsentDecision.Once)
+    case 2 => Right(MirrorConsentDecision.Always)
+    case 3 => Right(MirrorConsentDecision.Deny)
+    case _ => Left(StorageError.InvalidEnvelope)
+
+final case class MirrorConsentRecord(
+  contentTag: ByteVector,
+  mirrorDevicePub: Ed25519Public,
+  requesterUserPub: Ed25519Public,
+  requesterDevicePub: Ed25519Public,
+  decision: MirrorConsentDecision,
+  updatedAt: Long
+)

@@ -29,6 +29,12 @@ final class StoreKeys private (master: MasterKey):
   val groupKey: Key32 =
     derive(database.bytes, ByteVector.empty, Crypto.ascii("yochat-store/contact-group/v1"))
 
+  val fileIndexKey: Key32 =
+    derive(database.bytes, ByteVector.empty, Crypto.ascii("yochat-store/file-index/v1"))
+
+  val fileMetaKey: Key32 =
+    derive(database.bytes, ByteVector.empty, Crypto.ascii("yochat-store/file-meta/v1"))
+
   def identityKey: Key32 = identity
 
   def stateKey(sessionId: SessionId): Key32 =

@@ -5,6 +5,7 @@ import java.time.Clock
 
 import cats.effect.{IO, Ref, Resource}
 import cats.effect.std.Semaphore
+import cats.syntax.all.*
 import com.zaxxer.hikari.HikariConfig
 import org.sqlite.{SQLiteConfig, SQLiteDataSource}
 import org.typelevel.doobie.free.connection as FC
@@ -77,7 +78,8 @@ final class Store private[store] (
     wire: ByteVector,
     messageState: MessageState,
     attempts: Int = 0,
-    order: Option[yochat.core.s2.OrderStamp] = None
+    order: Option[yochat.core.s2.OrderStamp] = None,
+    file: Option[FileSendInsert] = None
   ): IO[Either[StorageError, AppendResult]] =
     MessageRepository.appendOutbound(
       runtime,
@@ -92,7 +94,8 @@ final class Store private[store] (
       wire,
       messageState,
       attempts,
-      order
+      order,
+      file
     )
 
   def appendInboundAndRetire(
@@ -106,7 +109,8 @@ final class Store private[store] (
     body: ByteVector,
     wire: ByteVector,
     retired: Vector[(SessionId, CutoverRole, CutoverEvidence)],
-    order: Option[yochat.core.s2.OrderStamp] = None
+    order: Option[yochat.core.s2.OrderStamp] = None,
+    file: Option[FileSendInsert] = None
   ): IO[Either[StorageError, AppendResult]] =
     MessageRepository.appendInboundAndRetire(
       runtime,
@@ -120,7 +124,8 @@ final class Store private[store] (
       body,
       wire,
       retired,
-      order
+      order,
+      file
     )
 
   def appendInbound(
@@ -133,7 +138,8 @@ final class Store private[store] (
     seq: Long,
     body: ByteVector,
     wire: ByteVector,
-    order: Option[yochat.core.s2.OrderStamp] = None
+    order: Option[yochat.core.s2.OrderStamp] = None,
+    file: Option[FileSendInsert] = None
   ): IO[Either[StorageError, AppendResult]] =
     MessageRepository.appendInbound(
       runtime,
@@ -146,7 +152,8 @@ final class Store private[store] (
       seq,
       body,
       wire,
-      order
+      order,
+      file
     )
 
   def loadMessage(
@@ -518,6 +525,14 @@ final class Store private[store] (
   def listSessions: IO[Either[StorageError, List[SessionRecord]]] =
     SessionRepository.list(runtime)
 
+  /** Best-effort main device for a peer user, taken from an established session. */
+  def peerDeviceFor(userPub: Ed25519Public): IO[Either[StorageError, Option[Ed25519Public]]] =
+    SessionRepository
+      .list(runtime)
+      .map(_.map(_.collectFirst {
+        case record if record.state.peerUserPub == userPub => record.state.peerDevicePub
+      }))
+
   def listConversations: IO[Either[StorageError, List[ConversationRecord]]] =
     ConversationRepository.list(runtime)
 
@@ -824,6 +839,162 @@ final class Store private[store] (
     now: Long
   ): IO[Either[StorageError, Unit]] =
     ContactGroupRepository.merge(runtime, groups, now)
+
+  // ---- S5 file transfer ----------------------------------------------------------------------------------------
+
+  def insertCompanionFileSend(insert: FileSendInsert, messageId: Long): IO[Either[StorageError, Unit]] =
+    runtime.run(FileRepository.insertStandalone(runtime, insert, messageId).void)
+
+  def loadFileSend(direction: FileDirection, peerDevicePub: Ed25519Public, sendId: ByteVector): IO[Either[StorageError, FileSendRecord]] =
+    FileRepository.load(runtime, direction, peerDevicePub, sendId)
+
+  def listFileSendsForConversation(conversationId: ByteVector): IO[Either[StorageError, Vector[FileSendRecord]]] =
+    FileRepository.listByConversation(runtime, conversationId)
+
+  def loadFileSendByMessage(messageId: Long): IO[Either[StorageError, Option[FileSendRecord]]] =
+    FileRepository.loadByMessage(runtime, messageId)
+
+  def listFileSends(direction: FileDirection, peerDevicePub: Ed25519Public): IO[Either[StorageError, Vector[FileSendRecord]]] =
+    FileRepository.listForPeer(runtime, direction, peerDevicePub)
+
+  def updateFileSendStatus(
+    direction: FileDirection,
+    peerDevicePub: Ed25519Public,
+    sendId: ByteVector,
+    status: FileSendStatus,
+    expiresAt: Long,
+    revision: Long,
+    now: Long
+  ): IO[Either[StorageError, Boolean]] =
+    FileRepository.updateSendStatus(runtime, direction, peerDevicePub, sendId, status, expiresAt, revision, now)
+
+  def createFileShare(
+    devicePub: Ed25519Public,
+    meta: FileShareMeta,
+    grants: Vector[FileShareGrant],
+    expiresAt: Option[Long],
+    now: Long
+  ): IO[Either[StorageError, FileShareRecord]] =
+    FileRepository.createShare(runtime, devicePub, meta, grants, expiresAt, now)
+
+  def loadFileShare(shareId: ByteVector): IO[Either[StorageError, FileShareRecord]] =
+    FileRepository.loadShare(runtime, shareId)
+
+  def listFileShares(devicePub: Ed25519Public): IO[Either[StorageError, Vector[FileShareRecord]]] =
+    FileRepository.listShares(runtime, devicePub)
+
+  def updateFileShareStatus(shareId: ByteVector, status: FileShareStatus, now: Long): IO[Either[StorageError, Boolean]] =
+    FileRepository.updateShareStatus(runtime, shareId, status, now)
+
+  def replaceFileShareGrants(shareId: ByteVector, grants: Vector[FileShareGrant]): IO[Either[StorageError, Unit]] =
+    FileRepository.replaceGrants(runtime, shareId, grants)
+
+  def listFileShareGrants(shareId: ByteVector): IO[Either[StorageError, Vector[FileShareGrant]]] =
+    FileRepository.listGrants(runtime, shareId)
+
+  def startTransferRecord(
+    downloadId: Option[ByteVector],
+    direction: TransferDirection,
+    kind: TransferKind,
+    contentTag: Option[ByteVector],
+    peerUserPub: Ed25519Public,
+    peerDevicePub: Ed25519Public,
+    startedAt: Long
+  ): IO[Either[StorageError, Long]] =
+    FileRepository.startTransfer(runtime, downloadId, direction, kind, contentTag, peerUserPub, peerDevicePub, startedAt)
+
+  def finishTransferRecord(
+    id: Long,
+    endedAt: Long,
+    bytes: Long,
+    outcome: TransferOutcome,
+    errorCode: Option[String]
+  ): IO[Either[StorageError, Unit]] =
+    FileRepository.finishTransfer(runtime, id, endedAt, bytes, outcome, errorCode)
+
+  def listTransferRecords(
+    contentTag: Option[ByteVector],
+    peerUserPub: Option[Ed25519Public],
+    from: Option[Long],
+    to: Option[Long],
+    limit: Int
+  ): IO[Either[StorageError, Vector[TransferRecord]]] =
+    FileRepository.listTransfers(runtime, contentTag, peerUserPub, from, to, limit)
+
+  def transferSummary(
+    contentTag: Option[ByteVector],
+    peerUserPub: Option[Ed25519Public],
+    from: Option[Long],
+    to: Option[Long]
+  ): IO[Either[StorageError, TransferSummary]] =
+    FileRepository.summary(runtime, contentTag, peerUserPub, from, to)
+
+  def deleteTransferRecords(from: Option[Long], to: Option[Long]): IO[Either[StorageError, Long]] =
+    FileRepository.deleteTransfers(runtime, from, to)
+
+  def upsertTransferProgress(
+    downloadId: ByteVector,
+    contentTag: ByteVector,
+    bitmap: ByteVector,
+    tempPath: String,
+    now: Long
+  ): IO[Either[StorageError, Unit]] =
+    FileRepository.upsertProgress(runtime, downloadId, contentTag, bitmap, tempPath, now)
+
+  def loadTransferProgress(downloadId: ByteVector): IO[Either[StorageError, TransferProgressRecord]] =
+    FileRepository.loadProgress(runtime, downloadId)
+
+  def deleteTransferProgress(downloadId: ByteVector): IO[Either[StorageError, Unit]] =
+    FileRepository.deleteProgress(runtime, downloadId)
+
+  def listStaleTransferProgress(before: Long): IO[Either[StorageError, Vector[TransferProgressRecord]]] =
+    FileRepository.listStaleProgress(runtime, before)
+
+  def upsertMirrorContent(
+    mirrorDevicePub: Ed25519Public,
+    sourceDevicePub: Ed25519Public,
+    meta: MirrorContentMeta,
+    status: MirrorContentStatus,
+    now: Long
+  ): IO[Either[StorageError, MirrorContentRecord]] =
+    FileRepository.upsertMirrorContent(runtime, mirrorDevicePub, sourceDevicePub, meta, status, now)
+
+  def loadMirrorContent(contentTag: ByteVector, mirrorDevicePub: Ed25519Public): IO[Either[StorageError, Vector[MirrorContentRecord]]] =
+    FileRepository.loadMirrorContent(runtime, contentTag, mirrorDevicePub)
+
+  def listMirrorContents(mirrorDevicePub: Ed25519Public): IO[Either[StorageError, Vector[MirrorContentRecord]]] =
+    FileRepository.listMirrorContents(runtime, mirrorDevicePub)
+
+  def updateMirrorContentStatus(
+    contentTag: ByteVector,
+    mirrorDevicePub: Ed25519Public,
+    status: MirrorContentStatus,
+    now: Long
+  ): IO[Either[StorageError, Unit]] =
+    FileRepository.updateMirrorContentStatus(runtime, contentTag, mirrorDevicePub, status, now)
+
+  def upsertMirrorRegistration(registration: MirrorRegistrationRecord): IO[Either[StorageError, Unit]] =
+    FileRepository.upsertMirrorRegistration(runtime, registration)
+
+  def listMirrorRegistrations(
+    sourceDevicePub: Ed25519Public,
+    contentTag: ByteVector
+  ): IO[Either[StorageError, Vector[MirrorRegistrationRecord]]] =
+    FileRepository.listMirrorRegistrations(runtime, sourceDevicePub, contentTag)
+
+  def upsertMirrorConsent(consent: MirrorConsentRecord): IO[Either[StorageError, Unit]] =
+    FileRepository.upsertMirrorConsent(runtime, consent)
+
+  def loadMirrorConsent(
+    contentTag: ByteVector,
+    mirrorDevicePub: Ed25519Public,
+    requesterUserPub: Ed25519Public,
+    requesterDevicePub: Ed25519Public
+  ): IO[Either[StorageError, Option[MirrorConsentRecord]]] =
+    FileRepository.loadMirrorConsent(runtime, contentTag, mirrorDevicePub, requesterUserPub, requesterDevicePub)
+
+  def contentTag(contentId: ByteVector): ByteVector =
+    StoreCrypto.fileContentTag(runtime.keys.fileIndexKey, contentId)
 
 object Store:
   private[store] val PeerDeviceListVersionKey: String = "peer-device-list-version"

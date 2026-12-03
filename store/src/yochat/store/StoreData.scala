@@ -293,6 +293,9 @@ final private[store] class CodecWriter private ():
     out.write(value.toArray)
     this
 
+  def string(value: String): CodecWriter =
+    bytes(ByteVector.view(value.getBytes(StandardCharsets.UTF_8)))
+
   def fixed(value: ByteVector): CodecWriter =
     out.write(value.toArray)
     this

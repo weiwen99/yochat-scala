@@ -120,4 +120,21 @@ private[store] object StoreCrypto:
       u64(seq)
     )
 
+  def fileSendMetaAad(sendId: ByteVector, direction: Int, peerDevicePub: ByteVector, conversationId: ByteVector): ByteVector =
+    aad("yochat-store/file-send-meta/v1", sendId, ByteVector(direction.toByte), peerDevicePub, conversationId)
+
+  def fileSendLeavesAad(sendId: ByteVector, direction: Int, peerDevicePub: ByteVector, conversationId: ByteVector): ByteVector =
+    aad("yochat-store/file-send-leaves/v1", sendId, ByteVector(direction.toByte), peerDevicePub, conversationId)
+
+  def fileShareAad(shareId: ByteVector, devicePub: ByteVector): ByteVector =
+    aad("yochat-store/file-share/v1", shareId, devicePub)
+
+  def fileProgressAad(downloadId: ByteVector): ByteVector =
+    aad("yochat-store/file-progress/v1", downloadId)
+
+  def mirrorContentAad(contentTag: ByteVector, mirrorDevicePub: ByteVector, sourceDevicePub: ByteVector): ByteVector =
+    aad("yochat-store/mirror-content/v1", contentTag, mirrorDevicePub, sourceDevicePub)
+
+  def fileContentTag(key: Key32, contentId: ByteVector): ByteVector = Crypto.hmacSha256(key.bytes, contentId).bytes
+
   def wireHash(wire: ByteVector): ByteVector = Crypto.sha256(wire).bytes
