@@ -4,6 +4,7 @@ import cats.effect.IO
 import scodec.bits.ByteVector
 
 import yochat.core.app.*
+import yochat.core.GroupEnvelope
 import yochat.core.RekeyAccept
 import yochat.core.RekeyRequest
 import yochat.core.WireFrame
@@ -89,7 +90,7 @@ final class AppEffectExecutor(
   identity: LocalIdentity,
   transport: AppTransport,
   onOutboundPersisted: (MessageRecord, Long) => IO[Unit] = (_, _) => IO.unit,
-  onGroupMessage: BufferedMessage => IO[Unit] = _ => IO.unit
+  onGroupMessage: (GroupEnvelope, ByteVector) => IO[Unit] = (_, _) => IO.unit
 ):
 
   def executeAll(effects: Vector[AppEffect]): IO[Either[AppExecutionError, Vector[Long]]] =
@@ -242,7 +243,7 @@ final class AppEffectExecutor(
                                   case Left(error) => IO.pure(Left(error))
                                   case Right(_)    =>
                                     onOutboundPersisted(append.message, lock).attempt.void *>
-                                      message.group.fold(IO.unit)(_ => onGroupMessage(toBuffered(message))).attempt.void.as(Right(()))
+                                      message.group.fold(IO.unit)(group => onGroupMessage(group, message.body)).attempt.void.as(Right(()))
                                 }
                               case Left(error)   => IO.pure(Left(AppExecutionError.StoreFailed(error)))
                             }
@@ -322,7 +323,7 @@ final class AppEffectExecutor(
                                           }.flatMap {
                                             case Left(error) => IO.pure(Left(error))
                                             case Right(_)    =>
-                                              message.group.fold(IO.unit)(_ => onGroupMessage(message)).attempt.void.as(Right(()))
+                                              message.group.fold(IO.unit)(group => onGroupMessage(group, message.body)).attempt.void.as(Right(()))
                                           }
                     yield appended
     yield result
@@ -571,20 +572,6 @@ final class AppEffectExecutor(
         group.authorSeq,
         yochat.store.GroupMessageDirection.Inbound
       )
-    )
-
-  private def toBuffered(message: OutgoingMessage): BufferedMessage =
-    BufferedMessage(
-      message.id,
-      message.authorPub,
-      message.devicePub,
-      message.seq,
-      message.body,
-      message.wire,
-      message.order,
-      message.quote,
-      message.file.map(_.descriptor),
-      message.group
     )
 
   private def ensureConversation(

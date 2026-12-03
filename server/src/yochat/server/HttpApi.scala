@@ -568,6 +568,13 @@ final class HttpApi private ():
                           case (_, Left(error))              => IO.pure(Left(error))
                       }
                     }
+                  } ~
+                  delete {
+                    completeResult(
+                      id(groupRaw) match
+                        case Right(groupId) => service.deleteChatGroupHistory(groupId)
+                        case Left(error)    => IO.pure(Left(error))
+                    )
                   }
               } ~
               path(Segment / "invite") { groupRaw =>
@@ -642,7 +649,8 @@ final class HttpApi private ():
                   entity(as[String]) { body =>
                     withObject(body) { json =>
                       (id(groupRaw), member(json, "userPub")) match
-                        case (Right(groupId), Right(member)) => service.blockChatGroupMember(groupId, member)
+                        case (Right(groupId), Right(member)) =>
+                          service.blockChatGroupMember(groupId, member, optionalField(json, "scope").getOrElse("group"))
                         case (Left(error), _)                => IO.pure(Left(error))
                         case (_, Left(error))                => IO.pure(Left(error))
                     }
@@ -654,7 +662,8 @@ final class HttpApi private ():
                   entity(as[String]) { body =>
                     withObject(body) { json =>
                       (id(groupRaw), member(json, "userPub")) match
-                        case (Right(groupId), Right(member)) => service.unblockChatGroupMember(groupId, member)
+                        case (Right(groupId), Right(member)) =>
+                          service.unblockChatGroupMember(groupId, member, optionalField(json, "scope").getOrElse("group"))
                         case (Left(error), _)                => IO.pure(Left(error))
                         case (_, Left(error))                => IO.pure(Left(error))
                     }

@@ -1,5 +1,7 @@
 package yochat.store
 
+import java.security.KeyPairGenerator
+
 import munit.FunSuite
 import scodec.bits.ByteVector
 
@@ -12,11 +14,16 @@ class GroupStoreSpec extends FunSuite:
   private val groupId = ByteVector.fill(16)(3.toByte)
 
   private def createOp(name: String): GroupOp =
-    val keys = Ed25519Private.from(ByteVector.fill(32)(4.toByte))
-    keys match
-      case Left(error) => throw new AssertionError(error)
-      case Right(key)  =>
-        GroupOps.create(groupId, ByteVector.fill(16)(5.toByte), A, A, 1L, name, key).fold(error => throw new AssertionError(error), identity)
+    val generated = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
+    val publicKey = Ed25519Public
+      .from(ByteVector.view(generated.getPublic.getEncoded).drop(12))
+      .fold(error => throw new AssertionError(error), identity)
+    val privateKey = Ed25519Private
+      .from(ByteVector.view(generated.getPrivate.getEncoded).drop(16))
+      .fold(error => throw new AssertionError(error), identity)
+    GroupOps
+      .create(groupId, ByteVector.fill(16)(5.toByte), publicKey, publicKey, 1L, name, privateKey)
+      .fold(error => throw new AssertionError(error), identity)
 
   test("groups, ops, invites, blocks, clocks and watermarks round-trip") {
     val directory = StoreTestSupport.temporaryDirectory("yochat-groups-")
@@ -25,7 +32,7 @@ class GroupStoreSpec extends FunSuite:
         for
           created <- store.createGroup(GroupRecord(groupId, "群名", A, Vector.empty, 0L, false, 10L, 10L))
           op       = createOp("群名")
-          appended <- store.appendGroupOp(op, 11L)
+          appended <- store.syncGroupOps(groupId, Vector(op), 11L)
           loaded   <- store.loadGroup(groupId)
           listed   <- store.listGroups
           seq1     <- store.groupNextAuthorSeq(groupId, A)
@@ -47,7 +54,7 @@ class GroupStoreSpec extends FunSuite:
           inserted  <- store.groupMessageMeta(77L)
         yield
           assert(created.isRight)
-          assert(StoreTestSupport.right(appended))
+          assert(StoreTestSupport.right(appended).exists(_.ops.exists(_.kind == GroupOpKind.Create)))
           assertEquals(StoreTestSupport.right(loaded).name, "群名")
           assertEquals(StoreTestSupport.right(loaded).ops.map(_.kind), Vector(GroupOpKind.Create))
           assertEquals(StoreTestSupport.right(listed).size, 1)

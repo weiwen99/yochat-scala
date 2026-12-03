@@ -330,7 +330,10 @@ final class ApiClient:
 
   def loadGroupView(groupId: String): Unit =
     request("GET", s"/api/chat-groups/$groupId/messages?limit=200", None).onComplete {
-      case Success(value) => groupView.set(Some(Json.parseGroupView(value)))
+      case Success(value) =>
+        Json.parseGroupView(value) match
+          case Some(view) => groupView.set(Some(view))
+          case None       => dom.window.console.warn(s"group view for $groupId has no group header")
       case Failure(_)     => ()
     }
 
@@ -374,11 +377,17 @@ final class ApiClient:
       loadSession()
     }
 
-  def blockChatGroupMember(groupId: String, userPub: String): Future[Unit] =
-    post(s"/api/chat-groups/$groupId/block", ujson.Obj("userPub" -> userPub)).map(_ => loadGroupView(groupId))
+  def blockChatGroupMember(groupId: String, userPub: String, scope: String = "group"): Future[Unit] =
+    post(s"/api/chat-groups/$groupId/block", ujson.Obj("userPub" -> userPub, "scope" -> scope)).map(_ => loadGroupView(groupId))
 
-  def unblockChatGroupMember(groupId: String, userPub: String): Future[Unit] =
-    post(s"/api/chat-groups/$groupId/unblock", ujson.Obj("userPub" -> userPub)).map(_ => loadGroupView(groupId))
+  def unblockChatGroupMember(groupId: String, userPub: String, scope: String = "group"): Future[Unit] =
+    post(s"/api/chat-groups/$groupId/unblock", ujson.Obj("userPub" -> userPub, "scope" -> scope)).map(_ => loadGroupView(groupId))
+
+  def deleteChatGroupHistory(groupId: String): Future[Unit] =
+    request("DELETE", s"/api/chat-groups/$groupId/messages", None).map { _ =>
+      loadGroupView(groupId)
+      ()
+    }
 
   def requestGroupResend(groupId: String, author: String, seqs: Vector[Long]): Future[Unit] =
     post(s"/api/chat-groups/$groupId/resend", ujson.Obj("author" -> author, "seqs" -> ujson.Arr(seqs.map(value => ujson.Num(value.toDouble))*)))

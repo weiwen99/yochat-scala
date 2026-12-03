@@ -35,6 +35,10 @@ final class Store private[store] (
   def isBlocked(userPub: Ed25519Public): IO[Boolean] =
     blockedPeers.get.map(_.contains(userPub)) // scalafix:ok DisableSyntax.no-unsafe-get
 
+  /** The in-memory block set, for callers that filter a batch instead of probing one peer. */
+  def blockedPeerSet: IO[Set[Ed25519Public]] =
+    blockedPeers.get // scalafix:ok DisableSyntax.no-unsafe-get
+
   def blockPeer(userPub: Ed25519Public, expectedLockGeneration: Long): IO[Either[StorageError, Boolean]] =
     BlockedPeerRepository.block(runtime, userPub, expectedLockGeneration).flatMap {
       case Right(changed) => blockedPeers.update(_ + userPub).as(Right(changed))
@@ -851,17 +855,11 @@ final class Store private[store] (
   def createGroup(record: GroupRecord): IO[Either[StorageError, Unit]] =
     runtime.run(GroupRepository.createGroup(runtime, record))
 
-  def saveGroup(record: GroupRecord): IO[Either[StorageError, Unit]] =
-    runtime.run(GroupRepository.saveGroup(runtime, record))
-
   def loadGroup(id: ByteVector): IO[Either[StorageError, GroupRecord]] =
     GroupRepository.loadGroup(runtime, id)
 
   def listGroups: IO[Either[StorageError, Vector[GroupRecord]]] =
     GroupRepository.listGroups(runtime)
-
-  def appendGroupOp(op: yochat.core.GroupOp, now: Long): IO[Either[StorageError, Boolean]] =
-    GroupRepository.appendOp(runtime, op, now)
 
   def syncGroupOps(groupId: ByteVector, ops: Vector[yochat.core.GroupOp], now: Long): IO[Either[StorageError, Option[GroupRecord]]] =
     GroupRepository.syncOps(runtime, groupId, ops, now)
@@ -889,6 +887,9 @@ final class Store private[store] (
 
   def listGroupAuthorSeqs(groupId: ByteVector): IO[Either[StorageError, Map[(Ed25519Public, Ed25519Public), Vector[Long]]]] =
     GroupRepository.listAuthorSeqs(runtime, groupId)
+
+  def deleteGroupHistory(groupId: ByteVector): IO[Either[StorageError, Unit]] =
+    GroupRepository.deleteHistory(runtime, groupId)
 
   def groupBlocks: IO[Either[StorageError, Map[ByteVector, Set[Ed25519Public]]]] =
     GroupRepository.listBlocks(runtime)

@@ -142,7 +142,10 @@ final class AppService private (
             result       <- json match
                               case Left(error)  => IO.pure(Left(ServiceError.StoreFailed(error.code)))
                               case Right(value) =>
-                                augmentChatGroups(value, running).flatMap(rendered => augmentRecovery(rendered, running.store)).map(Right(_))
+                                augmentChatGroups(value, running).flatMap {
+                                  case Left(error)     => IO.pure(Left(error))
+                                  case Right(rendered) => augmentRecovery(rendered, running.store).map(Right(_))
+                                }
           yield result
       }
     }
@@ -169,7 +172,11 @@ final class AppService private (
                 notification <- value.runtime.lastNotification
                 json         <- ApiJson.state(config, value.store, appState, online, fatal, notification)
                 rendered     <- json match
-                                  case Right(result) => augmentChatGroups(result, value).flatMap(rendered => augmentRecovery(rendered, value.store))
+                                  case Right(result) =>
+                                    augmentChatGroups(result, value).flatMap {
+                                      case Left(error)     => IO.pure(ApiJson.error(error))
+                                      case Right(rendered) => augmentRecovery(rendered, value.store)
+                                    }
                                   case Left(error)   => IO.pure(ApiJson.error(ServiceError.StoreFailed(error.code)))
               yield rendered
           }
@@ -441,11 +448,24 @@ final class AppService private (
   def dissolveChatGroup(groupId: ByteVector): IO[Either[ServiceError, Value]] =
     withChatGroup(_.dissolve(groupId).map(_.map(_ => ujson.Obj("dissolved" -> true))))
 
-  def blockChatGroupMember(groupId: ByteVector, user: yochat.core.Ed25519Public): IO[Either[ServiceError, Value]] =
-    withChatGroup(_.block(groupId, user).map(_.map(_ => ujson.Obj("blocked" -> true))))
+  def blockChatGroupMember(groupId: ByteVector, user: yochat.core.Ed25519Public, scope: String): IO[Either[ServiceError, Value]] =
+    blockScope(scope) match
+      case Left(error)        => IO.pure(Left(error))
+      case Right(globalBlock) => withChatGroup(_.block(groupId, user, globalBlock).map(_.map(_ => ujson.Obj("blocked" -> true))))
 
-  def unblockChatGroupMember(groupId: ByteVector, user: yochat.core.Ed25519Public): IO[Either[ServiceError, Value]] =
-    withChatGroup(_.unblock(groupId, user).map(_.map(_ => ujson.Obj("blocked" -> false))))
+  def unblockChatGroupMember(groupId: ByteVector, user: yochat.core.Ed25519Public, scope: String): IO[Either[ServiceError, Value]] =
+    blockScope(scope) match
+      case Left(error)        => IO.pure(Left(error))
+      case Right(globalBlock) => withChatGroup(_.unblock(groupId, user, globalBlock).map(_.map(_ => ujson.Obj("blocked" -> false))))
+
+  private def blockScope(scope: String): Either[ServiceError, Boolean] =
+    scope match
+      case "" | "group" => Right(false)
+      case "global"     => Right(true)
+      case _            => Left(ServiceError.BadRequest("group:bad-scope"))
+
+  def deleteChatGroupHistory(groupId: ByteVector): IO[Either[ServiceError, Value]] =
+    withChatGroup(_.deleteHistory(groupId).map(_.map(_ => ujson.Obj("deleted" -> true))))
 
   def requestChatGroupResend(
     groupId: ByteVector,
@@ -454,22 +474,25 @@ final class AppService private (
   ): IO[Either[ServiceError, Value]] =
     withChatGroup(_.requestResend(groupId, author, seqs).map(_.map(_ => ujson.Obj("requested" -> seqs.size))))
 
-  private def augmentChatGroups(value: Value, running: Running): IO[Value] =
+  private def augmentChatGroups(value: Value, running: Running): IO[Either[ServiceError, Value]] =
     running.groups match
       case None         =>
         IO.delay {
           value.obj("chatGroups") = ujson.Arr()
           value.obj("groupInvites") = ujson.Arr()
-          value
+          Right(value)
         }
       case Some(groups) =>
         for
           list    <- groups.listJson
           invites <- groups.invites()
-        yield
-          value.obj("chatGroups") = list.getOrElse(ujson.Arr())
-          value.obj("groupInvites") = invites.getOrElse(ujson.Arr())
-          value
+        yield (list, invites) match
+          case (Left(error), _)                       => Left(error)
+          case (_, Left(error))                       => Left(error)
+          case (Right(groupsJson), Right(inviteJson)) =>
+            value.obj("chatGroups") = groupsJson
+            value.obj("groupInvites") = inviteJson
+            Right(value)
 
   private def groupJson(group: yochat.store.ContactGroupRecord): Value =
     ujson.Obj(
@@ -663,7 +686,9 @@ final class AppService private (
                         case Right(value) =>
                           running.store.blockPeer(userPub, value).map(_.left.map(error => ServiceError.StoreFailed(error.code)))
             _      <- result match
-                        case Right(_) => IO.delay(hub.publish("state")) *> running.scheduler.notifyChange
+                        case Right(_) =>
+                          running.runtime.submit(AppEvent.SetPeerBlock(userPub, blocked = true)).void *>
+                            IO.delay(hub.publish("state")) *> running.scheduler.notifyChange
                         case Left(_)  => IO.unit
           yield result
         }
@@ -681,7 +706,9 @@ final class AppService private (
                         case Right(value) =>
                           running.store.unblockPeer(userPub, value).map(_.left.map(error => ServiceError.StoreFailed(error.code)))
             _      <- result match
-                        case Right(_) => IO.delay(hub.publish("state")) *> running.scheduler.notifyChange
+                        case Right(_) =>
+                          running.runtime.submit(AppEvent.SetPeerBlock(userPub, blocked = false)).void *>
+                            IO.delay(hub.publish("state")) *> running.scheduler.notifyChange
                         case Left(_)  => IO.unit
           yield result
         }
@@ -1383,10 +1410,10 @@ final class AppService private (
                                              relay,
                                              idleTimeoutMs = config.idleTimeoutMs,
                                              onState = _ => IO.delay(hub.publish("state")) *> scheduler.notifyChange,
-                                             onGroupMessage = message =>
+                                             onGroupMessage = (group, body) =>
                                                AppService
                                                  .readRef(groupRef)
-                                                 .flatMap(_.fold(IO.unit)(_.handleInbound(message)))
+                                                 .flatMap(_.fold(IO.unit)(_.handleInbound(group, body)))
                                                  .attempt
                                                  .void
                                                  .start
@@ -1433,6 +1460,12 @@ final class AppService private (
 
             def setBlock(groupId: ByteVector, userPub: yochat.core.Ed25519Public, blocked: Boolean): IO[Unit] =
               runtime.setGroupBlock(groupId, userPub, blocked)
+
+            def conversationsFor(userPub: yochat.core.Ed25519Public): IO[Vector[(yochat.core.Ed25519Public, ByteVector)]] =
+              runtime.conversationsFor(userPub)
+
+            def setPeerBlock(userPub: yochat.core.Ed25519Public, blocked: Boolean): IO[Unit] =
+              runtime.setPeerBlock(userPub, blocked)
           GroupService.create(store, gateway, identity, clock, IO.delay(hub.publish("state"))).map(Some(_))
 
   private def startFileService(

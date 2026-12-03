@@ -29,16 +29,6 @@ private[store] object GroupRepository:
       _          <- if changed == 1 then FC.unit else Sql.abort(StorageError.StorageFailure)
     yield ()
 
-  def saveGroup(runtime: StoreRuntime, record: GroupRecord): ConnectionIO[Unit] =
-    for
-      sealedName <- sealName(runtime, record)
-      changed    <-
-        sql"""UPDATE groups SET sealed_name = $sealedName, version = ${record.version}, dissolved = ${if record.dissolved then 1 else 0},
-             |  updated_at = ${record.updatedAt}
-             |WHERE id = ${record.id.toArray}""".stripMargin.update.run
-      _          <- if changed == 1 then FC.unit else Sql.abort(StorageError.NotFound("group"))
-    yield ()
-
   def loadGroup(runtime: StoreRuntime, id: ByteVector): IO[Either[StorageError, GroupRecord]] =
     runtime.run {
       rowGroup(id).flatMap {
@@ -69,23 +59,13 @@ private[store] object GroupRepository:
     }
 
   def listOps(runtime: StoreRuntime, groupId: ByteVector): IO[Either[StorageError, Vector[GroupOp]]] =
-    runtime.run {
-      sql"SELECT op_id, sealed_op FROM group_ops WHERE group_id = ${groupId.toArray} ORDER BY lamport, op_id".stripMargin
-        .query[(Array[Byte], Array[Byte])]
-        .to[List]
-        .flatMap(rows =>
-          rows.traverse { case (opIdRaw, sealedOp) =>
-            val aad = StoreCrypto.aad("yochat-store/group-op/v1", groupId, ByteVector.view(opIdRaw))
-            fromEither(StoreCrypto.open(runtime.keys.chatGroupKey, aad, sealedOp))
-              .flatMap(raw => fromEither(GroupOps.decode(raw).left.map(_ => StorageError.InvalidEnvelope)))
-          }
-        )
-        .map(_.toVector)
-    }
+    runtime.run(loadOpsProgram(runtime, groupId))
 
   /** Merge ops and persist the folded snapshot. Returns the folded record, or None when no valid `create` exists. */
   def syncOps(runtime: StoreRuntime, groupId: ByteVector, incoming: Vector[GroupOp], now: Long): IO[Either[StorageError, Option[GroupRecord]]] =
+    // ADR-0018 §2.8: an op for another group is ignored, never stored under this group's id.
     incoming
+      .filter(_.groupId == groupId)
       .foldLeft(IO.pure[Either[StorageError, Unit]](Right(()))) { (acc, op) =>
         acc.flatMap {
           case Left(error)  => IO.pure(Left(error))
@@ -262,6 +242,17 @@ private[store] object GroupRepository:
         .query[GroupMessageJoinRow]
         .to[List]
         .flatMap(rows => rows.traverse(decodeGroupMessage(runtime, groupId, _)).map(_.toVector))
+    }
+
+  /** Removes this machine's message rows and inbound dedupe keys for one group. Ops, watermarks, join baselines and the author clock stay, so
+    * sequences cannot rewind and membership state survives.
+    */
+  def deleteHistory(runtime: StoreRuntime, groupId: ByteVector): IO[Either[StorageError, Unit]] =
+    runtime.run {
+      val group = groupId.toArray
+      sql"DELETE FROM messages WHERE id IN (SELECT message_id FROM group_messages WHERE group_id = $group)".stripMargin.update.run *>
+        sql"DELETE FROM group_received WHERE group_id = $group".stripMargin.update.run *>
+        sql"DELETE FROM group_messages WHERE group_id = $group".stripMargin.update.run.void
     }
 
   /** Every stored author sequence, inbound and outbound: a snapshot watermark must tell a new member what the author had already written, or

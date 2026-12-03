@@ -309,7 +309,8 @@ final case class AppState(
   rekeyWindowAttempts: Int = 0,
   order: Map[ByteVector, OrderClock] = Map.empty,
   lateArrival: Option[LateArrival] = None,
-  groupBlocks: Map[ByteVector, Set[Ed25519Public]] = Map.empty
+  groupBlocks: Map[ByteVector, Set[Ed25519Public]] = Map.empty,
+  blockedPeers: Set[Ed25519Public] = Set.empty
 ):
 
   override def toString: String =

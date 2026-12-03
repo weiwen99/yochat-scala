@@ -17,10 +17,6 @@ final case class QuoteRef(authorPub: Ed25519Public, devicePub: Ed25519Public, se
 
   override def toString: String = s"QuoteRef(seq=$seq, excerptBytes=${excerpt.length})"
 
-final case class GroupEnvelope(groupId: ByteVector, kind: GroupKind, authorSeq: Long):
-
-  override def toString: String = s"GroupEnvelope(kind=$kind, authorSeq=$authorSeq)"
-
 final case class DataPayload(
   binding: Option[DataBinding],
   body: ByteVector,
@@ -83,10 +79,11 @@ object DataPayload:
       _       <- if group.kind == GroupKind.Chat then validChatSeq(group.authorSeq) else validControlSeq(group.authorSeq)
       binding <- payload.binding.map(value => encodeBindingOnly(value)).getOrElse(Right(ByteVector.empty))
       flags    = FlagsGroup | (if payload.binding.isDefined then FlagsBinding else 0)
-      writer   = CanonicalWriter().u8(GroupVersion).u8(flags)
-      _        = if binding.nonEmpty then writer.fixed(binding)
-      _        = writer.fixed(group.groupId).u8(GroupKind.code(group.kind)).u64(group.authorSeq)
-    yield writer.bytes(payload.body).result
+    yield
+      val writer = CanonicalWriter().u8(GroupVersion).u8(flags)
+      if binding.nonEmpty then writer.fixed(binding)
+      writer.fixed(group.groupId).u8(GroupKind.code(group.kind)).u64(group.authorSeq)
+      writer.bytes(payload.body).result
 
   private def encodeQuoted(payload: DataPayload): Either[CoreError, ByteVector] =
     payload.quote match

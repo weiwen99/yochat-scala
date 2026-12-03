@@ -9,6 +9,7 @@ import ujson.Value
 
 import yochat.core.{
   Crypto,
+  DataPayload,
   Ed25519Public,
   GroupAddProof,
   GroupControl,
@@ -20,17 +21,9 @@ import yochat.core.{
   GroupRole,
   GroupState
 }
-import yochat.core.app.{BufferedMessage, LocalIdentity}
-import yochat.store.{GroupInviteDirection, GroupInviteRecord, GroupInviteState, GroupMessageRow, GroupRecord, Store}
-
-/** The runtime capabilities group chat needs: send one encrypted body over a 1:1 conversation, and keep the in-memory block set in sync.
-  * Production wires [[AppRuntime]]; tests use a fake.
-  */
-trait GroupGateway:
-
-  def send(conversationId: ByteVector, body: ByteVector, envelope: GroupEnvelope): IO[Long]
-
-  def setBlock(groupId: ByteVector, userPub: Ed25519Public, blocked: Boolean): IO[Unit]
+import yochat.core.app.LocalIdentity
+import yochat.core.s2.PeerDeviceRole
+import yochat.store.{GroupInviteDirection, GroupInviteRecord, GroupInviteState, GroupMessageRow, GroupRecord, MessageState, StorageError, Store}
 
 /** S6 server-side group chat: membership log, invites, fanout, gaps and resend (ADR-0018/0019). */
 final class GroupService private (
@@ -39,10 +32,10 @@ final class GroupService private (
   identity: LocalIdentity,
   clock: Clock,
   onState: IO[Unit],
-  handler: cats.effect.std.Semaphore[IO]
+  mutex: cats.effect.std.Semaphore[IO]
 ):
 
-  private val Random = new SecureRandom()
+  private val secureRandom = new SecureRandom()
 
   private def userPub: Ed25519Public   = identity.user.publicKey
   private def devicePub: Ed25519Public = identity.device.publicKey
@@ -84,9 +77,11 @@ final class GroupService private (
                                                        acc.flatMap {
                                                          case Left(error)  => IO.pure(Left(error))
                                                          case Right(value) =>
-                                                           currentWatermarks(rec)
-                                                             .flatMap(marks => inviteInternal(rec, invitee, rec.ops, marks))
-                                                             .map(_.map(_ => value))
+                                                           currentWatermarks(rec).flatMap {
+                                                             case Left(error)  => IO.pure(Left(ServiceError.StoreFailed(error.code)))
+                                                             case Right(marks) =>
+                                                               inviteInternal(rec, invitee, rec.ops, marks).map(_.map(_ => value))
+                                                           }
                                                        }
                                                      }
                                                      .map(_.map(_ => rec))
@@ -115,7 +110,11 @@ final class GroupService private (
                     val pending = values
                       .exists(value => value.groupId == groupId && value.peerUserPub == invitee && value.state == GroupInviteState.Pending)
                     if pending then IO.pure(Left(ServiceError.BadRequest("group:already-invited")))
-                    else currentWatermarks(record).flatMap(marks => inviteInternal(record, invitee, record.ops, marks))
+                    else
+                      currentWatermarks(record).flatMap {
+                        case Left(error)  => IO.pure(Left(ServiceError.StoreFailed(error.code)))
+                        case Right(marks) => inviteInternal(record, invitee, record.ops, marks)
+                      }
                 }
             }
     }
@@ -180,7 +179,7 @@ final class GroupService private (
     ops: Vector[GroupOp],
     watermarks: Map[Ed25519Public, Long]
   ): IO[Either[ServiceError, Unit]] =
-    val inviteId = randomBytes(16)
+    val inviteId = randomBytes(GroupControl.InviteIdLength)
     val expires  = now + InviteTtlMs
     GroupControl.invite(inviteId, record.id, userPub, devicePub, expires, ops, watermarks, userPrivate) match
       case Left(_)        => IO.pure(Left(ServiceError.BadRequest("group:bad-invite")))
@@ -214,7 +213,7 @@ final class GroupService private (
       else if !state.members.contains(target) then Left(ServiceError.BadRequest("group:not-member"))
       else
         GroupOps
-          .remove(groupId, randomBytes(16), userPub, devicePub, nextLamport(record), target, userPrivate)
+          .remove(groupId, randomBytes(GroupOps.OpIdLength), userPub, devicePub, nextLamport(record), target, userPrivate)
           .left
           .map(_ => ServiceError.BadRequest("group:bad-op"))
     }
@@ -228,7 +227,7 @@ final class GroupService private (
       else if opBudgetExhausted(record) then Left(ServiceError.BadRequest("group:ops-full"))
       else
         GroupOps
-          .setRole(groupId, randomBytes(16), userPub, devicePub, nextLamport(record), target, role, userPrivate)
+          .setRole(groupId, randomBytes(GroupOps.OpIdLength), userPub, devicePub, nextLamport(record), target, role, userPrivate)
           .left
           .map(_ => ServiceError.BadRequest("group:bad-op"))
     }
@@ -242,7 +241,7 @@ final class GroupService private (
           case Left(_)  => Left(ServiceError.BadRequest("group:bad-name"))
           case Right(_) =>
             GroupOps
-              .rename(groupId, randomBytes(16), userPub, devicePub, nextLamport(record), name, userPrivate)
+              .rename(groupId, randomBytes(GroupOps.OpIdLength), userPub, devicePub, nextLamport(record), name, userPrivate)
               .left
               .map(_ => ServiceError.BadRequest("group:bad-op"))
     }
@@ -252,7 +251,7 @@ final class GroupService private (
       if userPub == state.owner then Left(ServiceError.Forbidden("group:owner-dissolve"))
       else
         GroupOps
-          .leave(groupId, randomBytes(16), userPub, devicePub, nextLamport(record), userPrivate)
+          .leave(groupId, randomBytes(GroupOps.OpIdLength), userPub, devicePub, nextLamport(record), userPrivate)
           .left
           .map(_ => ServiceError.BadRequest("group:bad-op"))
     }
@@ -262,7 +261,7 @@ final class GroupService private (
       if userPub != state.owner then Left(ServiceError.Forbidden("group:owner-only"))
       else
         GroupOps
-          .dissolve(groupId, randomBytes(16), userPub, devicePub, nextLamport(record), userPrivate)
+          .dissolve(groupId, randomBytes(GroupOps.OpIdLength), userPub, devicePub, nextLamport(record), userPrivate)
           .left
           .map(_ => ServiceError.BadRequest("group:bad-op"))
     }
@@ -283,10 +282,12 @@ final class GroupService private (
                   case Left(error)       => IO.pure(Left(ServiceError.StoreFailed(error.code)))
                   case Right(None)       => IO.pure(Left(ServiceError.StoreFailed("group-fold")))
                   case Right(Some(next)) =>
-                    val after = fold(next).map(_.members.keySet).getOrElse(before)
+                    val (nextState, ignored) = GroupOps.foldTracked(next.ops)
+                    val after                = nextState.map(_.members.keySet).getOrElse(before)
                     recordJoinBaselines(groupId, before, after) *> broadcast(next, (before ++ after).toVector).map {
                       case Left(error) => Left(error)
-                      case Right(_)    => Right(())
+                      case Right(_)    =>
+                        if ignored.contains(op.opId) then Left(ServiceError.BadRequest("group:op-ignored")) else Right(())
                     }
                 }
     }
@@ -302,7 +303,7 @@ final class GroupService private (
           if state.dissolved then IO.pure(Left(ServiceError.BadRequest("group:dissolved")))
           else if !state.members.contains(userPub) then IO.pure(Left(ServiceError.Forbidden("group:not-member")))
           else if body.trim.isEmpty then IO.pure(Left(ServiceError.BadRequest("group:empty")))
-          else if bytes.size > 262_144L then IO.pure(Left(ServiceError.BadRequest("group:too-large")))
+          else if bytes.size > DataPayload.MaxBodyBytes.toLong then IO.pure(Left(ServiceError.BadRequest("group:too-large")))
           else
             store.groupNextAuthorSeq(groupId, userPub).flatMap {
               case Left(error) => IO.pure(Left(ServiceError.StoreFailed(error.code)))
@@ -349,17 +350,16 @@ final class GroupService private (
 
   // ---- inbound control handling -------------------------------------------------------------------------------
 
-  def handleInbound(message: BufferedMessage): IO[Unit] =
-    handler.permit.use(_ => handleInboundLocked(message))
+  def handleInbound(group: GroupEnvelope, body: ByteVector): IO[Unit] =
+    mutex.permit.use(_ => handleInboundLocked(group, body))
 
-  private def handleInboundLocked(message: BufferedMessage): IO[Unit] =
-    message.group match
-      case Some(group) if group.kind != GroupKind.Chat =>
-        GroupControl.decode(group.kind, message.body) match
-          case Left(_)        => IO.unit
-          case Right(control) =>
-            handleControl(group.groupId, control).attempt.void *> onState
-      case _                                           => IO.unit
+  private def handleInboundLocked(group: GroupEnvelope, body: ByteVector): IO[Unit] =
+    if group.kind == GroupKind.Chat then IO.unit
+    else
+      GroupControl.decode(group.kind, body) match
+        case Left(_)        => IO.unit
+        case Right(control) =>
+          handleControl(group.groupId, control).attempt.void *> onState
 
   def reconcile(): IO[Unit] =
     store.listAllGroupMessageMeta.flatMap {
@@ -455,16 +455,29 @@ final class GroupService private (
             case Some(state) if state.members.contains(control.user) => IO.pure[Either[ServiceError, Unit]](Right(()))
             case Some(state) if canManage(userPub, state)            =>
               val proof = GroupAddProof(control.inviteId, control.signature)
-              GroupOps.add(invite.groupId, randomBytes(16), userPub, devicePub, nextLamport(record), control.user, proof, userPrivate) match
+              GroupOps.add(
+                invite.groupId,
+                randomBytes(GroupOps.OpIdLength),
+                userPub,
+                devicePub,
+                nextLamport(record),
+                control.user,
+                proof,
+                userPrivate
+              ) match
                 case Left(_)   => IO.pure[Either[ServiceError, Unit]](Left(ServiceError.BadRequest("group:bad-op")))
                 case Right(op) =>
                   store
                     .syncGroupOps(invite.groupId, Vector(op), now)
                     .flatMap {
                       case Right(Some(next)) =>
-                        store.updateGroupInviteState(invite.inviteId, GroupInviteState.Accepted, now).void *>
-                          recordJoinBaselines(invite.groupId, state.members.keySet, state.members.keySet + control.user) *>
-                          broadcast(next, (state.members.keySet + control.user).toVector).void
+                        val (nextState, ignored) = GroupOps.foldTracked(next.ops)
+                        if ignored.contains(op.opId) || !nextState.exists(_.members.contains(control.user)) then
+                          store.updateGroupInviteState(invite.inviteId, GroupInviteState.Rejected, now).void
+                        else
+                          store.updateGroupInviteState(invite.inviteId, GroupInviteState.Accepted, now).void *>
+                            recordJoinBaselines(invite.groupId, state.members.keySet, state.members.keySet + control.user) *>
+                            broadcast(next, (state.members.keySet + control.user).toVector).void
                       case _                 => IO.unit
                     }
                     .as(Right(()): Either[ServiceError, Unit])
@@ -517,12 +530,6 @@ final class GroupService private (
 
   // ---- queries ------------------------------------------------------------------------------------------------
 
-  def list(): IO[Either[ServiceError, Vector[GroupRecord]]] =
-    store.listGroups.flatMap {
-      case Left(error)   => IO.pure(Left(ServiceError.StoreFailed(error.code)))
-      case Right(values) => IO.pure(Right(values))
-    }
-
   def listJson: IO[Either[ServiceError, Value]] =
     store.listGroups.flatMap {
       case Left(error)   => IO.pure(Left(ServiceError.StoreFailed(error.code)))
@@ -534,34 +541,33 @@ final class GroupService private (
               case Left(error)  => IO.pure(Left(error))
               case Right(items) =>
                 for
-                  names <- contactNames(state.members.keySet)
-                  last  <- store.listGroupMessages(record.id, 50)
-                  at     = last
-                             .getOrElse(Vector.empty)
-                             .filter(_.meta.kind == GroupKind.Chat)
-                             .map(_.meta.createdAt)
-                             .maxOption
-                             .getOrElse(0L)
-                yield Right(
-                  items :+ ujson.Obj(
-                    "id"            -> record.id.toHex,
-                    "name"          -> state.name,
-                    "owner"         -> state.owner.bytes.toHex,
-                    "selfRole"      -> state.members.get(userPub).map(roleName).getOrElse("none"),
-                    "memberCount"   -> state.members.size,
-                    "dissolved"     -> state.dissolved,
-                    "lastMessageAt" -> ujson.Num(at.toDouble),
-                    "members"       -> ujson.Arr(
-                      state.members.toVector.map { case (member, role) =>
-                        ujson.Obj(
-                          "userPub"     -> member.bytes.toHex,
-                          "role"        -> roleName(role),
-                          "displayName" -> names.getOrElse(member, member.bytes.toHex.take(8))
+                  namesResult <- contactNames(state.members.keySet)
+                  lastResult  <- store.listGroupMessages(record.id, 50)
+                yield (namesResult, lastResult) match
+                  case (Left(error), _)            => Left(ServiceError.StoreFailed(error.code))
+                  case (_, Left(error))            => Left(ServiceError.StoreFailed(error.code))
+                  case (Right(names), Right(last)) =>
+                    val at = last.filter(_.meta.kind == GroupKind.Chat).map(_.meta.createdAt).maxOption.getOrElse(0L)
+                    Right(
+                      items :+ ujson.Obj(
+                        "id"            -> record.id.toHex,
+                        "name"          -> state.name,
+                        "owner"         -> state.owner.bytes.toHex,
+                        "selfRole"      -> state.members.get(userPub).map(roleName).getOrElse("none"),
+                        "memberCount"   -> state.members.size,
+                        "dissolved"     -> state.dissolved,
+                        "lastMessageAt" -> ujson.Num(at.toDouble),
+                        "members"       -> ujson.Arr(
+                          state.members.toVector.map { case (member, role) =>
+                            ujson.Obj(
+                              "userPub"     -> member.bytes.toHex,
+                              "role"        -> roleName(role),
+                              "displayName" -> names.getOrElse(member, member.bytes.toHex.take(8))
+                            )
+                          }*
                         )
-                      }*
+                      )
                     )
-                  )
-                )
             }
           }
           .map(_.map(items => ujson.Arr(items*): Value))
@@ -574,26 +580,47 @@ final class GroupService private (
         case Some(state) if !state.members.contains(userPub) => IO.pure(Left(ServiceError.Forbidden("group:not-member")))
         case Some(state)                                     =>
           for
-            rows       <- store.listGroupMessages(groupId, math.min(math.max(limit, 1), 1_000))
-            blocks     <- store.groupBlocks
-            watermarks <- store.groupWatermarks(groupId)
-            rendered   <- rows match
-                            case Left(error)   => IO.pure(Left(ServiceError.StoreFailed(error.code)))
-                            case Right(values) =>
-                              val chat = dedupe(values.filter(_.meta.kind == GroupKind.Chat))
-                              for
-                                names <- contactNames(chat.map(_.meta.authorPub).toSet ++ state.members.keySet)
-                                gaps   =
-                                  computeGaps(values, blocks.getOrElse(Map.empty).getOrElse(groupId, Set.empty), watermarks.getOrElse(Map.empty))
-                              yield Right(
-                                ujson.Obj(
-                                  "group"    -> groupJson(record, state, names),
-                                  "messages" -> ujson.Arr(chat.map(row => messageJson(row, names))*),
-                                  "events"   -> ujson.Arr(GroupOps.events(record.ops).map(eventJson)*),
-                                  "gaps"     -> ujson.Arr(gaps.map(gapJson)*)
-                                )
-                              ): Either[ServiceError, Value]
+            rowsResult   <- store.listGroupMessages(groupId, math.min(math.max(limit, 1), 1_000))
+            blocksResult <- store.groupBlocks
+            global       <- store.blockedPeerSet
+            marksResult  <- store.groupWatermarks(groupId)
+            rendered     <- (rowsResult, blocksResult, marksResult) match
+                              case (Left(error), _, _)                          => IO.pure(Left(ServiceError.StoreFailed(error.code)))
+                              case (_, Left(error), _)                          => IO.pure(Left(ServiceError.StoreFailed(error.code)))
+                              case (_, _, Left(error))                          => IO.pure(Left(ServiceError.StoreFailed(error.code)))
+                              case (Right(values), Right(blocks), Right(marks)) =>
+                                val chat = dedupe(values.filter(_.meta.kind == GroupKind.Chat))
+                                contactNames(chat.map(_.meta.authorPub).toSet ++ state.members.keySet).map {
+                                  case Left(error)  => Left(ServiceError.StoreFailed(error.code))
+                                  case Right(names) =>
+                                    val gaps =
+                                      computeGaps(
+                                        values,
+                                        blocks.getOrElse(groupId, Set.empty) ++ global,
+                                        marks
+                                      )
+                                    Right(
+                                      ujson.Obj(
+                                        "group"    -> groupJson(record, state, names),
+                                        "messages" -> ujson.Arr(chat.map(row => messageJson(row, names))*),
+                                        "events"   -> ujson.Arr(GroupOps.events(record.ops).map(eventJson)*),
+                                        "gaps"     -> ujson.Arr(gaps.map(gapJson)*)
+                                      )
+                                    ): Either[ServiceError, Value]
+                                }
           yield rendered
+    }
+
+  /** Deletes this machine's copy of the group's messages. Ops, watermarks and the author clock stay, so sequences cannot rewind. */
+  def deleteHistory(groupId: ByteVector): IO[Either[ServiceError, Unit]] =
+    withGroup(groupId) { record =>
+      fold(record) match
+        case Some(state) if state.members.contains(userPub) =>
+          store.deleteGroupHistory(groupId).map {
+            case Left(error) => Left(ServiceError.StoreFailed(error.code))
+            case Right(_)    => Right(())
+          }
+        case _                                              => IO.pure(Left(ServiceError.Forbidden("group:not-member")))
     }
 
   def invites(): IO[Either[ServiceError, Value]] =
@@ -602,16 +629,38 @@ final class GroupService private (
       case Right(values) => IO.pure(Right(ujson.Arr(values.filter(_.state == GroupInviteState.Pending).map(inviteJson)*)))
     }
 
-  def block(groupId: ByteVector, target: Ed25519Public): IO[Either[ServiceError, Unit]] =
-    store.blockGroupPeer(groupId, target, now).flatMap {
-      case Left(error) => IO.pure(Left(ServiceError.StoreFailed(error.code)))
-      case Right(_)    => gateway.setBlock(groupId, target, blocked = true).as(Right(()))
-    }
+  def block(groupId: ByteVector, target: Ed25519Public, global: Boolean): IO[Either[ServiceError, Unit]] =
+    if global then setGlobalBlock(groupId, target, blocked = true)
+    else
+      store.blockGroupPeer(groupId, target, now).flatMap {
+        case Left(error) => IO.pure(Left(ServiceError.StoreFailed(error.code)))
+        case Right(_)    => gateway.setBlock(groupId, target, blocked = true).as(Right(()))
+      }
 
-  def unblock(groupId: ByteVector, target: Ed25519Public): IO[Either[ServiceError, Unit]] =
-    store.unblockGroupPeer(groupId, target).flatMap {
-      case Left(error) => IO.pure(Left(ServiceError.StoreFailed(error.code)))
-      case Right(_)    => gateway.setBlock(groupId, target, blocked = false).as(Right(()))
+  def unblock(groupId: ByteVector, target: Ed25519Public, global: Boolean): IO[Either[ServiceError, Unit]] =
+    if global then setGlobalBlock(groupId, target, blocked = false)
+    else
+      store.unblockGroupPeer(groupId, target).flatMap {
+        case Left(error) => IO.pure(Left(ServiceError.StoreFailed(error.code)))
+        case Right(_)    => gateway.setBlock(groupId, target, blocked = false).as(Right(()))
+      }
+
+  /** A global block is the S4 `blocked_peers` row; the group merely gates who may set it from a group context. */
+  private def setGlobalBlock(groupId: ByteVector, target: Ed25519Public, blocked: Boolean): IO[Either[ServiceError, Unit]] =
+    withGroup(groupId) { record =>
+      fold(record) match
+        case Some(state) if state.members.contains(userPub) =>
+          store.lockGeneration.flatMap {
+            case Left(error)  => IO.pure(Left(ServiceError.StoreFailed(error.code)))
+            case Right(value) =>
+              val changed =
+                if blocked then store.blockPeer(target, value) else store.unblockPeer(target, value)
+              changed.flatMap {
+                case Left(error) => IO.pure(Left(ServiceError.StoreFailed(error.code)))
+                case Right(_)    => gateway.setPeerBlock(target, blocked).as(Right(()))
+              }
+          }
+        case _                                              => IO.pure(Left(ServiceError.Forbidden("group:not-member")))
     }
 
   def requestResend(groupId: ByteVector, author: Ed25519Public, seqs: Vector[Long]): IO[Either[ServiceError, Unit]] =
@@ -670,7 +719,10 @@ final class GroupService private (
         }
 
   private def broadcast(record: GroupRecord, recipients: Vector[Ed25519Public]): IO[Either[ServiceError, Unit]] =
-    currentWatermarks(record).flatMap(marks => broadcastWith(record, recipients, marks))
+    currentWatermarks(record).flatMap {
+      case Left(error)  => IO.pure(Left(ServiceError.StoreFailed(error.code)))
+      case Right(marks) => broadcastWith(record, recipients, marks)
+    }
 
   private def broadcastWith(
     record: GroupRecord,
@@ -689,10 +741,10 @@ final class GroupService private (
           }
         }
 
-  private def currentWatermarks(record: GroupRecord): IO[Map[Ed25519Public, Long]] =
+  private def currentWatermarks(record: GroupRecord): IO[Either[StorageError, Map[Ed25519Public, Long]]] =
     store.listGroupAuthorSeqs(record.id).map {
-      case Right(values) => values.map { case ((author, _), seqs) => author -> seqs.maxOption.getOrElse(0L) }
-      case Left(_)       => Map.empty[Ed25519Public, Long]
+      case Right(values) => Right(values.map { case ((author, _), seqs) => author -> seqs.maxOption.getOrElse(0L) })
+      case Left(error)   => Left(error)
     }
 
   private def sendControl(to: Ed25519Public, groupId: ByteVector, kind: GroupKind, bytes: ByteVector): IO[Either[ServiceError, Unit]] =
@@ -709,28 +761,46 @@ final class GroupService private (
     }
 
   private def conversationFor(member: Ed25519Public): IO[Option[ByteVector]] =
-    store.listConversations.map {
-      case Right(values) => values.find(_.peerUserPub == member).map(_.id)
-      case Left(_)       => None
-    }
+    for
+      conversations <- gateway.conversationsFor(member)
+      devices       <- store.loadPeerDeviceList(member)
+    yield devices match
+      case Right(list)                    =>
+        list.entries.find(entry => entry.role == PeerDeviceRole.Primary && entry.revokedAt.isEmpty) match
+          case Some(entry) => conversations.find(_._1 == entry.devicePub).map(_._2)
+          case None        => None
+      case Left(StorageError.NotFound(_)) =>
+        conversations.headOption.map(_._2) // no signed list: fall back to the contact's primary session
+      case Left(_)                        => None
 
-  private def contactNames(users: Set[Ed25519Public]): IO[Map[Ed25519Public, String]] =
+  private def contactNames(users: Set[Ed25519Public]): IO[Either[StorageError, Map[Ed25519Public, String]]] =
     store.listContacts.map {
       case Right(values) =>
-        values.flatMap { record =>
+        Right(values.flatMap { record =>
           val name = record.data.alias.filter(_.nonEmpty).getOrElse(record.data.channelLabel)
           if users.contains(record.userPub) then Some(record.userPub -> name) else None
-        }.toMap
-      case Left(_)       => Map.empty
+        }.toMap)
+      case Left(error)   => Left(error)
     }
 
   private def dedupe(rows: Vector[GroupMessageRow]): Vector[GroupMessageRow] =
     rows
       .groupBy(row => (row.meta.authorPub, row.meta.authorSeq))
       .values
-      .map(_.minBy(_.meta.messageId))
+      .map { copies =>
+        val chosen = copies.minBy(_.meta.messageId)
+        chosen.copy(state = aggregateState(copies.map(_.state)))
+      }
       .toVector
       .sortBy(row => (row.meta.createdAt, row.meta.messageId))
+
+  /** ADR-0019 §7: one delivered copy means sent; only every copy failing shows a failure. */
+  private def aggregateState(states: Vector[MessageState]): MessageState =
+    if states.contains(MessageState.Delivered) then MessageState.Delivered
+    else if states.contains(MessageState.Sent) then MessageState.Sent
+    else if states.contains(MessageState.Pending) then MessageState.Pending
+    else if states.nonEmpty && states.forall(_ == MessageState.Failed) then MessageState.Failed
+    else states.headOption.getOrElse(MessageState.Pending)
 
   private def computeGaps(
     rows: Vector[GroupMessageRow],
@@ -747,7 +817,9 @@ final class GroupService private (
       .toVector
       .flatMap { case ((author, device), values) =>
         val seqs  = values.map(_.meta.authorSeq).distinct.sorted
-        val floor = math.max(baselines.getOrElse(author, 0L) + 1L, seqs.headOption.getOrElse(1L))
+        val floor = baselines.get(author) match
+          case Some(baseline) => baseline + 1L
+          case None           => seqs.headOption.getOrElse(1L)
         val max   = seqs.lastOption.getOrElse(0L)
         val holes = (floor to max).filterNot(seqs.contains).toVector
         if holes.isEmpty then None else Some((author, device, holes))
@@ -761,7 +833,7 @@ final class GroupService private (
       "dissolved" -> state.dissolved,
       "members"   -> ujson.Arr(
         state.members.toVector
-          .sortBy { case (user, role) => (roleCode(role), user.bytes.toHex) }
+          .sortBy { case (user, role) => (GroupRole.code(role), user.bytes.toHex) }
           .map { case (member, role) =>
             ujson.Obj(
               "userPub"     -> member.bytes.toHex,
@@ -820,15 +892,9 @@ final class GroupService private (
       case GroupRole.Admin  => "admin"
       case GroupRole.Member => "member"
 
-  private def roleCode(role: GroupRole): Int =
-    role match
-      case GroupRole.Owner  => 0
-      case GroupRole.Admin  => 1
-      case GroupRole.Member => 2
-
   private def randomBytes(length: Int): ByteVector =
     val bytes = new Array[Byte](length)
-    Random.nextBytes(bytes)
+    secureRandom.nextBytes(bytes)
     ByteVector.view(bytes)
 
   private val InviteTtlMs: Long = 7L * 24L * 60L * 60L * 1_000L

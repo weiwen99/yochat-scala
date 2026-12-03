@@ -187,3 +187,30 @@ class GroupOpsSpec extends FunSuite:
     val tampered = GroupControl.encode(invite).update(20, 0.toByte)
     assert(GroupControl.decode(GroupKind.Invite, tampered).isLeft)
   }
+
+  test("fold ignores and reports ops that belong to another group") {
+    val first  = groupId(11)
+    val second = groupId(12)
+    val foreign = add(second, A, B, 2L, 21)
+    val (state, ignored) = GroupOps.foldTracked(Vector(create(first, A), foreign))
+    assertEquals(state.map(_.id), Some(first))
+    assertEquals(state.flatMap(_.members.get(B.publicKey)), None)
+    assert(ignored.contains(foreign.opId))
+  }
+
+  test("foldTracked reports a no-op leave as ignored") {
+    val group = groupId(13)
+    val leave = GroupOps
+      .leave(group, opId(22), B.publicKey, B.publicKey, 2L, B.privateKey)
+      .fold(error => fail(s"leave: $error"), identity)
+    val (state, ignored) = GroupOps.foldTracked(Vector(create(group, A), leave))
+    assertEquals(state.map(_.members.keySet), Some(Set(A.publicKey)))
+    assert(ignored.contains(leave.opId))
+  }
+
+  test("a control payload cannot smuggle an op from another group") {
+    val group   = groupId(14)
+    val foreign = add(groupId(15), A, B, 2L, 23)
+    assert(GroupControl.snapshot(group, A.publicKey, A.publicKey, Vector(create(group, A), foreign), Map.empty, A.privateKey).isLeft)
+    assert(GroupControl.invite(ByteVector.fill(16)(2), group, A.publicKey, A.publicKey, 1000L, Vector(foreign), Map.empty, A.privateKey).isLeft)
+  }

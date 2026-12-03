@@ -37,6 +37,8 @@ final class Http:
 
   def postEmpty(url: String): HttpResult = send("POST", url, Some("{}"))
 
+  def delete(url: String): HttpResult = send("DELETE", url, None)
+
   def postAsync(url: String, body: Value): CompletableFuture[HttpResult] =
     val request = requestBuilder("POST", url, Some(ujson.write(body))).build()
     client

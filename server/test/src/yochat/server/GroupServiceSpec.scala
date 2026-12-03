@@ -9,6 +9,7 @@ import scodec.bits.ByteVector
 
 import yochat.core.*
 import yochat.core.app.LocalIdentity
+import yochat.core.s2.{PeerDeviceEntry, PeerDeviceList, PeerDeviceRole}
 import yochat.store.*
 
 /** Service-level S6 contract: validation, role gates, leave/dissolve, blocking and resend authorization, without a relay. */
@@ -17,8 +18,10 @@ class GroupServiceSpec extends FunSuite:
   private val Now = Instant.ofEpochMilli(1_800_000_000_000L)
 
   private final class RecordingOutbox extends GroupGateway:
-    private val sent   = scala.collection.mutable.ArrayBuffer.empty[(ByteVector, GroupEnvelope)]
-    private val blocks = scala.collection.mutable.ArrayBuffer.empty[(ByteVector, Ed25519Public, Boolean)]
+    private val sent               = scala.collection.mutable.ArrayBuffer.empty[(ByteVector, GroupEnvelope)]
+    private val blocks             = scala.collection.mutable.ArrayBuffer.empty[(ByteVector, Ed25519Public, Boolean)]
+    private val peerBlocks         = scala.collection.mutable.ArrayBuffer.empty[(Ed25519Public, Boolean)]
+    private val peerConversations  = scala.collection.mutable.Map.empty[Ed25519Public, Vector[(Ed25519Public, ByteVector)]]
 
     def send(conversationId: ByteVector, body: ByteVector, envelope: GroupEnvelope): IO[Long] =
       IO.delay {
@@ -26,15 +29,29 @@ class GroupServiceSpec extends FunSuite:
         sent.size.toLong
       }
 
+    def conversationsFor(userPub: Ed25519Public): IO[Vector[(Ed25519Public, ByteVector)]] =
+      IO.pure(peerConversations.getOrElse(userPub, Vector.empty))
+
+    def addConversation(userPub: Ed25519Public, devicePub: Ed25519Public, conversationId: ByteVector): Unit =
+      peerConversations.update(userPub, Vector((devicePub, conversationId)))
+
     def setBlock(groupId: ByteVector, userPub: Ed25519Public, blocked: Boolean): IO[Unit] =
       IO.delay {
         blocks += ((groupId, userPub, blocked))
         ()
       }
 
+    def setPeerBlock(userPub: Ed25519Public, blocked: Boolean): IO[Unit] =
+      IO.delay {
+        peerBlocks += ((userPub, blocked))
+        ()
+      }
+
     def envelopes: Vector[GroupEnvelope] = sent.map(_._2).toVector
 
     def blockCalls: Vector[(ByteVector, Ed25519Public, Boolean)] = blocks.toVector
+
+    def peerBlockCalls: Vector[(Ed25519Public, Boolean)] = peerBlocks.toVector
 
   private final case class Env(store: Store, service: GroupService, outbox: RecordingOutbox, peer: Ed25519KeyPair, peerConv: ByteVector)
 
@@ -53,6 +70,7 @@ class GroupServiceSpec extends FunSuite:
                       Ed25519KeyPair(store.identity.devicePrivate, store.identity.devicePublic)
                     )
         outbox   <- IO.pure(new RecordingOutbox)
+        _         = outbox.addConversation(peer.publicKey, peer.publicKey, peerConv)
         service  <- GroupService.create(store, outbox, identity, Clock.fixed(Now, ZoneOffset.UTC), IO.unit)
       yield body(Env(store, service, outbox, peer, peerConv))
     }
@@ -167,11 +185,76 @@ class GroupServiceSpec extends FunSuite:
     fixture { env =>
       val record = right(env.service.create("群", Vector(env.peer.publicKey)).unsafeRunSync())
       addMember(env, record.id, env.peer)
-      assertEquals(env.service.block(record.id, env.peer.publicKey).unsafeRunSync(), Right(()))
+      assertEquals(env.service.block(record.id, env.peer.publicKey, global = false).unsafeRunSync(), Right(()))
       assertEquals(stored(env.store.groupBlocks.unsafeRunSync()).getOrElse(record.id, Set.empty), Set(env.peer.publicKey))
-      assertEquals(env.service.unblock(record.id, env.peer.publicKey).unsafeRunSync(), Right(()))
+      assertEquals(env.service.unblock(record.id, env.peer.publicKey, global = false).unsafeRunSync(), Right(()))
       assertEquals(stored(env.store.groupBlocks.unsafeRunSync()).getOrElse(record.id, Set.empty), Set.empty[Ed25519Public])
       assertEquals(env.outbox.blockCalls.map(_._3), Vector(true, false))
+    }
+  }
+
+  test("a global block from a group writes blocked_peers and updates the runtime") {
+    fixture { env =>
+      val record = right(env.service.create("群", Vector(env.peer.publicKey)).unsafeRunSync())
+      addMember(env, record.id, env.peer)
+      assertEquals(env.service.block(record.id, env.peer.publicKey, global = true).unsafeRunSync(), Right(()))
+      assert(env.store.isBlocked(env.peer.publicKey).unsafeRunSync())
+      assertEquals(env.outbox.peerBlockCalls, Vector((env.peer.publicKey, true)))
+      assertEquals(env.service.unblock(record.id, env.peer.publicKey, global = true).unsafeRunSync(), Right(()))
+      assert(!env.store.isBlocked(env.peer.publicKey).unsafeRunSync())
+    }
+  }
+
+  test("an accept that folds out because the group is full is rejected, not accepted") {
+    fixture { env =>
+      val record = right(env.service.create("满员群", Vector.empty).unsafeRunSync())
+      (0 until GroupOps.MaxMembers - 1).foreach(index => addMember(env, record.id, ExecutorTestSupport.edPair(), seed = 0x40 + index))
+      val full = stored(env.store.loadGroup(record.id).unsafeRunSync())
+      assertEquals(GroupOps.fold(full.ops).map(_.members.size), Some(GroupOps.MaxMembers))
+      val late      = ExecutorTestSupport.edPair()
+      val inviteId  = ByteVector.fill(16)(0x77.toByte)
+      val nowMillis = Now.toEpochMilli
+      stored(
+        env.store
+          .createGroupInvite(
+            GroupInviteRecord(
+              inviteId,
+              record.id,
+              GroupInviteDirection.Outgoing,
+              late.publicKey,
+              GroupInviteState.Pending,
+              full.ops,
+              Map.empty,
+              nowMillis + 60_000L,
+              nowMillis,
+              nowMillis
+            )
+          )
+          .unsafeRunSync()
+      )
+      val accept = GroupControl
+        .accept(inviteId, record.id, late.publicKey, late.publicKey, nowMillis, late.privateKey)
+        .fold(error => fail(s"accept: $error"), identity)
+      env.service.handleInbound(GroupEnvelope(record.id, GroupKind.InviteAccept, 0L), GroupControl.encode(accept)).unsafeRunSync()
+      assertEquals(stored(env.store.loadGroupInvite(inviteId).unsafeRunSync()).state, GroupInviteState.Rejected)
+      val after = stored(env.store.loadGroup(record.id).unsafeRunSync())
+      assertEquals(GroupOps.fold(after.ops).map(_.members.size), Some(GroupOps.MaxMembers))
+    }
+  }
+
+  test("fanout skips a revoked primary device and does not fall back to another conversation") {
+    fixture { env =>
+      val record = right(env.service.create("群", Vector(env.peer.publicKey)).unsafeRunSync())
+      addMember(env, record.id, env.peer)
+      val revoked = PeerDeviceEntry(env.peer.publicKey, PeerDeviceRole.Primary, "old", joinedAt = 0L, revokedAt = Some(1L))
+      val list    = PeerDeviceList
+        .create(env.peer.privateKey, env.peer.publicKey, 1L, 1L, Vector(revoked))
+        .fold(error => fail(s"device list: $error"), identity)
+      stored(env.store.upsertPeerDeviceList(list, 1L).unsafeRunSync())
+      val sent = right(env.service.sendChat(record.id, "hello").unsafeRunSync())
+      assertEquals(sent("sent").num.toInt, 0)
+      assertEquals(env.outbox.envelopes.count(_.kind == GroupKind.Chat), 0)
+      assertEquals(sent("unreachable").arr.map(_.str).toVector, Vector(env.peer.publicKey.bytes.toHex))
     }
   }
 
@@ -203,17 +286,17 @@ class GroupServiceSpec extends FunSuite:
   }
 
   /** Injects a valid `add` op the way the inviter would after receiving the invitee's signed acceptance. */
-  private def addMember(env: Env, groupId: ByteVector, invitee: Ed25519KeyPair): GroupRecord =
+  private def addMember(env: Env, groupId: ByteVector, invitee: Ed25519KeyPair, seed: Int = 0x31): GroupRecord =
     val user = env.store.identity.userPrivate match
       case Some(value) => value
       case None        => fail("fixture identity is not primary")
-    val inviteId  = ByteVector.fill(16)(0x31.toByte)
+    val inviteId  = ByteVector.fill(15)(0x31.toByte) :+ seed.toByte
     val acceptSig = Crypto
       .sign(invitee.privateKey, GroupOps.acceptPayload(groupId, inviteId, invitee.publicKey))
       .fold(error => fail(s"accept signature: $error"), identity)
     val record    = stored(env.store.loadGroup(groupId).unsafeRunSync())
     val lamport   = record.ops.map(_.lamport).maxOption.getOrElse(0L) + 1L
     val op        = GroupOps
-      .add(groupId, ByteVector.fill(16)(0x32.toByte), env.store.identity.userPublic, env.store.identity.devicePublic, lamport, invitee.publicKey, GroupAddProof(inviteId, acceptSig), user)
+      .add(groupId, ByteVector.fill(15)(0x32.toByte) :+ seed.toByte, env.store.identity.userPublic, env.store.identity.devicePublic, lamport, invitee.publicKey, GroupAddProof(inviteId, acceptSig), user)
       .fold(error => fail(s"add op: $error"), identity)
     stored(env.store.syncGroupOps(groupId, Vector(op), Now.toEpochMilli).unsafeRunSync()).getOrElse(fail("fold failed"))

@@ -71,6 +71,15 @@ object GroupPanel:
 
   private def memberStrip(api: ApiClient, ui: UiState, group: ChatGroup): HtmlElement =
     val manageable = group.selfRole == "owner" || group.selfRole == "admin"
+
+    def renameGroup(): Unit =
+      Option(dom.window.prompt("新的群名（最多 120 字节）", group.name)).map(_.trim).filter(_.nonEmpty).foreach { next =>
+        api.renameChatGroup(group.id, next).onComplete {
+          case Success(_)    => ()
+          case Failure(fail) => ui.failure(api.describeError(fail))
+        }
+      }
+
     div(
       cls := "group-members",
       div(
@@ -106,32 +115,11 @@ object GroupPanel:
               "邀请联系人"
             )
           else div(),
-          if group.selfRole == "owner" then
+          if manageable then
             button(
               cls := "link-button",
               tpe := "button",
-              onClick --> (_ =>
-                Option(dom.window.prompt("新的群名（最多 120 字节）", group.name)).map(_.trim).filter(_.nonEmpty).foreach { next =>
-                  api.renameChatGroup(group.id, next).onComplete {
-                    case Success(_)    => ()
-                    case Failure(fail) => ui.failure(api.describeError(fail))
-                  }
-                }
-              ),
-              "改名"
-            )
-          else if manageable then
-            button(
-              cls := "link-button",
-              tpe := "button",
-              onClick --> (_ =>
-                Option(dom.window.prompt("新的群名（最多 120 字节）", group.name)).map(_.trim).filter(_.nonEmpty).foreach { next =>
-                  api.renameChatGroup(group.id, next).onComplete {
-                    case Success(_)    => ()
-                    case Failure(fail) => ui.failure(api.describeError(fail))
-                  }
-                }
-              ),
+              onClick --> (_ => renameGroup()),
               "改名"
             )
           else div(),
@@ -204,11 +192,40 @@ object GroupPanel:
                     }
                 ),
                 "本群拉黑"
+              ),
+              button(
+                cls := "link-button small",
+                tpe := "button",
+                onClick --> (_ =>
+                  if dom.window.confirm(s"全局拉黑 ${member.displayName}？其消息在所有共同群都不再落盘、不显示；不影响其他联系人。") then
+                    api.blockChatGroupMember(group.id, member.userPub, scope = "global").onComplete {
+                      case Success(_)    => ui.notify("已全局拉黑")
+                      case Failure(fail) => ui.failure(api.describeError(fail))
+                    }
+                ),
+                "全局拉黑"
               )
             )
           }
         )
-      else div()
+      else div(),
+      if group.selfRole == "none" then div()
+      else
+        div(
+          cls := "group-actions",
+          button(
+            cls := "link-button",
+            tpe := "button",
+            onClick --> (_ =>
+              if dom.window.confirm(s"删除「${group.name}」在本机的全部聊天记录？此操作只影响本机，成员与群名保留，且不通知其他成员。") then
+                api.deleteChatGroupHistory(group.id).onComplete {
+                  case Success(_)    => ui.notify("已删除本群历史")
+                  case Failure(fail) => ui.failure(api.describeError(fail))
+                }
+            ),
+            "删除本群历史"
+          )
+        )
     )
 
   private def eventsSection(view: GroupView, name: String => String): HtmlElement =

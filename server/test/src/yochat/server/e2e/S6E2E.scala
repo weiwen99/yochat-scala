@@ -109,6 +109,23 @@ object S6E2E:
         if response.ok && response.json("messages").arr.exists(_.obj("body").str == "after unblock") then Some(response.json) else None
       }
 
+      // A global block applies to every common group, not just this one.
+      ensure(http.post(s"${trio.a.base}/api/chat-groups/$groupId/block", ujson.Obj("userPub" -> cUser, "scope" -> "global")).ok, "global block C failed")
+      val aRowsBeforeGlobal = groupRows(trio.a, groupId)
+      ensure(http.post(s"${trio.c.base}/api/chat-groups/$groupId/messages", ujson.Obj("body" -> "globally blocked")).ok, "C send failed")
+      Thread.sleep(1_500L)
+      ensure(groupRows(trio.a, groupId) == aRowsBeforeGlobal, "A stored a globally blocked member's message")
+      ensure(
+        !http.get(s"${trio.a.base}/api/chat-groups/$groupId/messages").json("messages").arr.exists(_.obj("body").str == "globally blocked"),
+        "A displayed a globally blocked message"
+      )
+      ensure(http.post(s"${trio.a.base}/api/chat-groups/$groupId/unblock", ujson.Obj("userPub" -> cUser, "scope" -> "global")).ok, "global unblock C failed")
+      ensure(http.post(s"${trio.c.base}/api/chat-groups/$groupId/messages", ujson.Obj("body" -> "after global unblock")).ok, "C send after global unblock failed")
+      awaitValue(trio.a, "A receives C after global unblock") { _ =>
+        val response = http.get(s"${trio.a.base}/api/chat-groups/$groupId/messages")
+        if response.ok && response.json("messages").arr.exists(_.obj("body").str == "after global unblock") then Some(response.json) else None
+      }
+
       val bSent = http.post(s"${trio.b.base}/api/chat-groups/$groupId/messages", ujson.Obj("body" -> "from b"))
       ensure(bSent.ok, s"B group send failed: ${bSent.status} ${bSent.body}")
       awaitValue(trio.a, "A receives B") { _ =>
@@ -180,6 +197,17 @@ object S6E2E:
       val afterDissolve = http.post(s"${trio.b.base}/api/chat-groups/$groupId/messages", ujson.Obj("body" -> "late"))
       ensure(!afterDissolve.ok, "B could send after dissolve")
 
+      // Deleting local history clears message rows but keeps the op log and membership.
+      val opsBeforeDelete = groupOps(trio.a, groupId)
+      val historyDeleted  = http.delete(s"${trio.a.base}/api/chat-groups/$groupId/messages")
+      ensure(historyDeleted.ok, s"delete history failed: ${historyDeleted.status} ${historyDeleted.body}")
+      val cleared = http.get(s"${trio.a.base}/api/chat-groups/$groupId/messages")
+      ensure(cleared.ok && cleared.json("messages").arr.isEmpty, "history deletion left messages visible")
+      ensure(groupOps(trio.a, groupId) == opsBeforeDelete, "history deletion removed membership ops")
+      awaitValue(trio.a, "group survives history deletion") { state =>
+        state.obj.get("chatGroups").flatMap(_.arr.find(_.obj("id").str == groupId))
+      }
+
       // A second group exercises a plain member leaving.
       val second = http.post(s"${trio.a.base}/api/chat-groups", ujson.Obj("name" -> "二人群", "members" -> ujson.Arr(bUser)))
       ensure(second.ok, s"second group create failed: ${second.status} ${second.body}")
@@ -202,7 +230,7 @@ object S6E2E:
         if state.obj.get("chatGroups").flatMap(_.arr.find(_.obj("id").str == secondId)).isEmpty then Some(state) else None
       }
 
-      s"group=$groupId members=3 preJoinHidden=ok block=ok resent=$droppedSeq removal=ok dissolve=ok leave=ok handshakes=${handshakes.size}"
+      s"group=$groupId members=3 preJoinHidden=ok block=ok globalBlock=ok resent=$droppedSeq removal=ok dissolve=ok history=ok leave=ok handshakes=${handshakes.size}"
     }
 
   private def dbCounts(service: ServiceProcess): String =
@@ -216,6 +244,17 @@ object S6E2E:
         }
       s"messages=${count("SELECT COUNT(*) FROM messages")} group_messages=${count("SELECT COUNT(*) FROM group_messages")} " +
         s"invites=${count("SELECT COUNT(*) FROM group_invites")} ops=${count("SELECT COUNT(*) FROM group_ops")}"
+    }
+
+  private def groupOps(service: ServiceProcess, groupId: String): Long =
+    Using.resource(java.sql.DriverManager.getConnection(s"jdbc:sqlite:${service.dataDir.resolve("data.db")}")) { connection =>
+      Using.resource(connection.prepareStatement("SELECT COUNT(*) FROM group_ops WHERE group_id = ?")) { statement =>
+        statement.setBytes(1, scodec.bits.ByteVector.fromValidHex(groupId).toArray)
+        Using.resource(statement.executeQuery()) { result =>
+          result.next()
+          result.getLong(1)
+        }
+      }
     }
 
   private def groupRows(service: ServiceProcess, groupId: String): Long =

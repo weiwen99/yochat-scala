@@ -41,6 +41,7 @@ node --check shell/browser-runtime.js
 bash -n desktop-gate.sh
 ./mill server.e2e
 ./mill server.s5mirrore2e
+./mill server.s6e2e
 ./mill server.s2e2e
 ./mill server.s2perf
 ./mill server.s2bperf

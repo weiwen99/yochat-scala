@@ -28,11 +28,13 @@ object AppStateRestore:
       lock     <- store.lockGeneration
       snapshot <- store.snapshot
       blocks   <- store.groupBlocks
-      result   <- (lock, snapshot) match
-                    case (Left(error), _)                   => IO.pure(Left(error))
-                    case (_, Left(error))                   => IO.pure(Left(error))
-                    case (Right(generation), Right(values)) =>
-                      fromSnapshot(store, generation, values, blocks.getOrElse(Map.empty)) match
+      blocked  <- store.listBlockedPeers
+      result   <- (lock, snapshot, blocked) match
+                    case (Left(error), _, _)                             => IO.pure(Left(error))
+                    case (_, Left(error), _)                             => IO.pure(Left(error))
+                    case (_, _, Left(error))                             => IO.pure(Left(error))
+                    case (Right(generation), Right(values), Right(rows)) =>
+                      fromSnapshot(store, generation, values, blocks.getOrElse(Map.empty), rows.map(_.userPub).toSet) match
                         case Left(error)  => IO.pure(Left(error))
                         case Right(state) =>
                           ordersFrom(store, values).flatMap {
@@ -59,7 +61,8 @@ object AppStateRestore:
     store: Store,
     generation: Long,
     snapshot: StoreSnapshot,
-    groupBlocks: Map[ByteVector, Set[Ed25519Public]]
+    groupBlocks: Map[ByteVector, Set[Ed25519Public]],
+    blockedPeers: Set[Ed25519Public]
   ): Either[StorageError, AppState] =
     for
       userPrivate   <- store.identity.userPrivate.toRight(StorageError.InvalidArgument("primary_user_private"))
@@ -81,7 +84,8 @@ object AppStateRestore:
       invitations = invitations,
       outgoing = outgoing,
       connection = ConnectionState.Offline,
-      groupBlocks = groupBlocks
+      groupBlocks = groupBlocks,
+      blockedPeers = blockedPeers
     )
 
   private def ordersFrom(store: Store, snapshot: StoreSnapshot): IO[Either[StorageError, Map[ByteVector, OrderClock]]] =

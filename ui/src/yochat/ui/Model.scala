@@ -285,13 +285,16 @@ object Json:
       recoveryRestored = bool(value, "recoveryRestored").getOrElse(false)
     )
 
-  def parseGroupView(value: Value): GroupView =
-    GroupView(
-      group = field(value, "group").flatMap(parseChatGroup).getOrElse(ChatGroup("", "", "", "none", 0, false, 0L, Vector.empty)),
-      messages = array(value, "messages").flatMap(parseGroupMessage),
-      events = array(value, "events").flatMap(parseGroupEvent),
-      gaps = array(value, "gaps").flatMap(parseGroupGap)
-    )
+  /** Returns None when the response carries no group header: a read failure must not turn into a fabricated empty group. */
+  def parseGroupView(value: Value): Option[GroupView] =
+    field(value, "group").flatMap(parseChatGroup).map { group =>
+      GroupView(
+        group = group,
+        messages = array(value, "messages").flatMap(parseGroupMessage),
+        events = array(value, "events").flatMap(parseGroupEvent),
+        gaps = array(value, "gaps").flatMap(parseGroupGap)
+      )
+    }
 
   private def parseChatGroup(value: Value): Option[ChatGroup] =
     for
