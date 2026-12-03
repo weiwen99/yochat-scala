@@ -17,5 +17,5 @@
 
 ## 未覆盖
 
-- 16 人满员的端到端投递只由 `GroupServiceSpec`（成员上限校验）与 `GroupOpsSpec`（fold 拒绝第 17 人）覆盖，没有 16 进程 E2E；`groupPerf` 未实现，性能门升级人工（见 `impl.md`）。
-- 群内文件与引用按设计不进入 S6，因此没有对应测试。
+- 16 人满员的端到端投递由 `GroupScaleE2E` 覆盖：`server.groupE2e`（功能，开发入口）与 `server.groupPerf`（性能门，`check.sh`）跑 120 对握手、16 人建群、15 份扇出与 1,000 条计时；口径与判据主机见 ADR-0021。`GroupServiceSpec` 的成员上限校验与 `GroupOpsSpec` 的第 17 人拒绝继续保留。
+- 多作者并发、16 人以上、跨主机群扇出不在门内（ADR-0021 非目标）；群内文件与引用按设计不进入 S6，因此没有对应测试。

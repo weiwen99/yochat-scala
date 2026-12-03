@@ -207,6 +207,37 @@ object server extends CommonModule with ScalafmtModule with ScalafixModule:
     ()
   }
 
+  /** 16-member group scale functional entry (ADR-0021): 120 handshakes, at-cap group, fanout assertions. Development entry point. */
+  def groupE2e(): Command[Unit] = Task.Command {
+    os.proc(
+      "java",
+      "-cp",
+      test.runClasspath().map(_.path).mkString(java.io.File.pathSeparator),
+      "yochat.server.e2e.GroupScaleE2E"
+    ).call(
+      cwd = moduleDir,
+      stdout = os.Inherit,
+      stderr = os.Inherit
+    )
+    ()
+  }
+
+  /** 16-member group performance gate (ADR-0021): 1,000 measured messages under 120s on the baseline host. */
+  def groupPerf(): Command[Unit] = Task.Command {
+    os.proc(
+      "java",
+      "-cp",
+      test.runClasspath().map(_.path).mkString(java.io.File.pathSeparator),
+      "yochat.server.e2e.GroupScaleE2E",
+      "--perf"
+    ).call(
+      cwd = moduleDir,
+      stdout = os.Inherit,
+      stderr = os.Inherit
+    )
+    ()
+  }
+
   def s5mirrore2e(): Command[Unit] = Task.Command {
     os.proc("java", "-cp", test.runClasspath().map(_.path).mkString(java.io.File.pathSeparator), "yochat.server.e2e.S5MirrorE2E").call(
       cwd = moduleDir,

@@ -42,6 +42,8 @@ bash -n desktop-gate.sh
 ./mill server.e2e
 ./mill server.s5mirrore2e
 ./mill server.s6e2e
+# 16-member group gate (ADR-0021): 1,000 messages under 120s, 15 frames each; baseline host only.
+./mill server.groupPerf
 ./mill server.s2e2e
 ./mill server.s2perf
 ./mill server.s2bperf

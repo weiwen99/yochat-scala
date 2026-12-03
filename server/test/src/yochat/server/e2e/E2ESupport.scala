@@ -383,6 +383,22 @@ final class ServiceProcess(
       }
     }
 
+  /** The OS process id, or -1 once the process is stopped; used by the 16-member scale gate for RSS. */
+  def pid: Long =
+    processRef.get().map(_.pid()).getOrElse(-1L)
+
+  /** Resident set size in KiB via `ps`, or -1 when the process is gone. */
+  def rssKb: Long =
+    val current = pid
+    if current <= 0 then -1L
+    else
+      try
+        val process = new ProcessBuilder("ps", "-o", "rss=", "-p", current.toString).redirectErrorStream(true).start()
+        val output  = new String(process.getInputStream.readAllBytes(), StandardCharsets.UTF_8).trim
+        process.waitFor()
+        if process.exitValue() == 0 && output.nonEmpty then output.linesIterator.next().trim.toLong else -1L
+      catch case NonFatal(_) => -1L
+
   def logText: String =
     if Files.exists(log) then Files.readAllLines(log).asScala.mkString("\n") else ""
 
