@@ -1,6 +1,6 @@
 # Plan 0018 implementation
 
-Status: S6-A/B/C implemented (2026-12-03); implementation review rounds 1–2 closed every finding (fixed or recorded) except the 16-member performance gate, which is escalated to the owner. The only red test gate is the pre-existing, machine-bound `ThroughputSpec` timing assertion, which fails identically on the baseline commit `0e6abe7` on this host.
+Status: S6-A/B/C implemented (2026-12-03); implementation review rounds 1–3 closed every finding (fixed or recorded) except the 16-member performance gate, which is escalated to the owner. The red timing gates are machine-bound and fail identically on baseline `0e6abe7` on this host: `ThroughputSpec` (1,000 store writes <5 s) and `server.e2e` `PERF#10K` (10,000 messages <60 s; baseline 132.7 s vs current 128.3 s).
 
 ## Delivered
 
@@ -128,6 +128,7 @@ Round 3 结论：P1=0；新增发现 6 条（2 P2、4 P3），均已修复或记
 | Server | `./mill server.test` | PASS 452/452; `GroupServiceSpec` 14/14 (validation, roles, dissolve, op cap, per-group and global block, resend, device rule, full-group accept) |
 | S6 E2E | `./mill server.s6e2e` | PASS 25 s: `members=3 preJoinHidden=ok block=ok globalBlock=ok resent=1 removal=ok dissolve=ok history=ok leave=ok handshakes=3` |
 | UI | `./mill ui.fastLinkJS` + `node --check shell/main.js` | PASS |
+| S1 E2E | `./mill server.e2e` | E2E#1–#17 functional contracts PASS; `PERF#10K` FAIL at 128.3 s against the <60 s gate. Baseline `0e6abe7` on the same host measured 132.7 s with the same command, so this is host-bound, not an S6 regression; recorded, not silently relaxed |
 | Formatting | `./mill <module>.checkFormat` (core, store, transport, files, server, ui) | PASS |
 | Scalafix | `./mill <module>.fix --check` (core, store, server, ui) | PASS |
 | Core purity | `check.sh` grep over `core/src` | PASS (no hits) |
@@ -140,6 +141,7 @@ Round 3 结论：P1=0；新增发现 6 条（2 P2、4 P3），均已修复或记
 - `GroupInviteState.Failed` is stored but no endpoint lists outgoing invites, so the inviter does not see it yet; it exists for diagnostics and a later outgoing-invite view.
 - History deletion cancels pending outbound first and waits up to 2 s; a send that is enqueued in the last instant before the row delete can still fail once. The window is bounded and does not loop.
 - After history deletion, `group_received` keeps logical keys whose `message_id` no longer exists; a re-delivered duplicate is skipped, but a quote recorded against that id would be dangling. Duplicate quotes for deleted history are not expected in S6.
+- On this host, `server.e2e` `PERF#10K` fails its 60 s bound (current 128.3 s, baseline `0e6abe7` 132.7 s); functional E2E#1–#17 pass. The gate is recorded as host-bound, not relaxed in code.
 - **16-member performance gate is not implemented.** No `groupPerf` harness and no measured 16-member 1,000-message receipt; this is the one open review finding, escalated to the owner (2–3 engineer-days for a 16-process/120-handshake harness on a dedicated host). Do not present smaller samples as the gate.
 - Group messages are not indexed by the 1:1 search endpoint; a group-aware search is not in S6.
 - Invites expire after 7 days; an expired invite is marked on the accepting side but no timer prunes them in the background.
