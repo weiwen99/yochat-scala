@@ -107,3 +107,14 @@ _Avoid_: 节点, 副本服务器
 **传输记录**:
 A persisted provider- or requester-side row for a download or browse, aggregatable by content, contact and time range; removable in bulk or by range.
 _Avoid_: 日志, 历史
+
+## Group chat (S6)
+
+- **Chat group / 群**：a set of users with a shared signed membership log (`group_ops`), a name, and one owner. Distinct from a contact group (分组, a local label in `contact_groups`).
+- **Group owner / 所有者**：the creator; cannot be removed; only the owner can appoint admins, dissolve the group, or transfer nothing (transfer not in S6).
+- **Group admin / 管理员**：may add members, invite, rename, and remove plain members; cannot remove admins or the owner.
+- **Group op**：a signed, immutable membership/name operation. Ops fold in `(lamport, opId)` order into the member set, roles and name.
+- **Author sequence / 作者序号**：per-group, per-author monotonic chat number carried in `DataPayload` v5; used for dedup, ordering and gap detection.
+- **Group snapshot**：a signed control message carrying the full op log; broadcast on every membership change and used to onboard new members.
+- **Group-scoped block / 群内拉黑**：a local-only decision to drop a member's chat messages in one group before persistence; no signal is sent to the blocked member.
+
