@@ -25,6 +25,7 @@ object Icons:
       case "chat"    => "M4 5h16v11H9l-5 4z"
       case "people"  => "M9 8a3 3 0 1 0 0 6 3 3 0 0 0 0-6M3 20c0-3.3 2.7-6 6-6s6 2.7 6 6M17 8h4M19 6v4"
       case "devices" => "M4 5h16v10H4zM8 19h8M12 15v4"
+      case "files"   => "M4 6h6l2 2h8v10H4zM8 12h8M8 15h5"
       case "lock"    => "M5 10h14v10H5zM8 10V7a4 4 0 0 1 8 0v3"
       case "shield"  => "M12 3l7 3v5c0 5-3 8-7 10-4-2-7-5-7-10V6zM8.5 12l2.3 2.3L16 9.3"
       case "send"    => "M5 12h13M13 6l6 6-6 6"

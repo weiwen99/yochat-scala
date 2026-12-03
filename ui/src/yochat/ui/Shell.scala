@@ -41,6 +41,21 @@ object Shell:
             else
               Some(
                 railButton(
+                  "files",
+                  "文件",
+                  ui.view.signal.map(_ == View.Files),
+                  () => {
+                    ui.view.set(View.Files)
+                    ui.mobileList.set(true)
+                  }
+                )
+              )
+          },
+          child.maybe <-- api.state.signal.map { state =>
+            if state.readOnly then None
+            else
+              Some(
+                railButton(
                   "devices",
                   "设备",
                   ui.view.signal.map(_ == View.Devices),
@@ -76,6 +91,7 @@ object Shell:
           case View.Chat     => ChatPanel(api, ui)
           case View.Contacts => ContactsPanel(api, ui)
           case View.Devices  => DevicesPanel(api, ui)
+          case View.Files    => FilesPanel(api, ui)
         }
       ),
       child.maybe <-- ui.addFriend.signal.map(value => if value then Some(AddFriendDialog(api, ui)) else None),

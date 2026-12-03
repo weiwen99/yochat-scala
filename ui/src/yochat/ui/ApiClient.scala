@@ -365,6 +365,115 @@ final class ApiClient:
       ()
     }
 
+  def sendFile(conversationId: String, path: String, copy: Boolean, expiryDays: Long, caption: String): Future[Unit] =
+    post(
+      "/api/files/send",
+      ujson.Obj(
+        "conversationId" -> conversationId,
+        "path"           -> path,
+        "copy"           -> copy,
+        "expiryDays"     -> expiryDays,
+        "caption"        -> caption
+      )
+    ).map { _ =>
+      loadMessages(conversationId)
+      ()
+    }
+
+  def uploadFile(file: dom.File): Future[String] =
+    val promise = js.Promise[String] { (resolve, reject) =>
+      val reader = new dom.FileReader()
+      reader.onload = _ =>
+        val body = reader.result.asInstanceOf[js.typedarray.ArrayBuffer] // scalafix:ok DisableSyntax.asInstanceOf
+        val init = js.Dynamic.literal(
+          method = "POST",
+          headers = js.Dictionary("X-Yochat-Filename" -> file.name, "Content-Type" -> "application/octet-stream"),
+          body = body
+        )
+        dom
+          .fetch("/api/files/upload", init.asInstanceOf[dom.RequestInit]) // scalafix:ok DisableSyntax.asInstanceOf
+          .toFuture
+          .flatMap(response => response.text().toFuture)
+          .onComplete {
+            case Success(text)  =>
+              Try(ujson.read(text)).toOption.flatMap(value => Json.string(value, "path")) match
+                case Some(path) => resolve(path)
+                case None       => reject(new ApiException("upload"))
+            case Failure(error) => reject(error)
+          }
+      reader.onerror = _ => reject(new ApiException("upload-read"))
+      reader.readAsArrayBuffer(file)
+    }
+    promise.toFuture
+
+  def startFileDownload(messageId: Long): Future[String] =
+    post("/api/files/downloads", ujson.Obj("messageId" -> messageId)).map(value => Json.string(value, "downloadId").getOrElse(""))
+
+  def fileDownloads(): Future[Vector[DownloadInfo]] =
+    request("GET", "/api/files/downloads", None).map(Json.parseDownloads)
+
+  def cancelFileDownload(downloadId: String): Future[Unit] =
+    post(s"/api/files/downloads/$downloadId/cancel", ujson.Obj()).map(_ => ())
+
+  def registerMirror(downloadId: String): Future[Unit] =
+    post(s"/api/files/mirrors/$downloadId/register", ujson.Obj()).map(_ => ())
+
+  def revokeFileSend(messageId: Long, conversationId: String): Future[Unit] =
+    post(s"/api/files/messages/$messageId/revoke", ujson.Obj()).map(_ => loadMessages(conversationId))
+
+  def extendFileSend(messageId: Long, conversationId: String, expiryDays: Long): Future[Unit] =
+    post(s"/api/files/messages/$messageId/extend", ujson.Obj("expiryDays" -> expiryDays)).map(_ => loadMessages(conversationId))
+
+  def fileShares(): Future[Vector[ShareInfo]] =
+    request("GET", "/api/files/shares", None).map(Json.parseShares)
+
+  def registerFileShare(
+    path: String,
+    displayName: String,
+    kind: String,
+    grants: Vector[(String, String)],
+    expiresAt: Option[Long]
+  ): Future[String] =
+    val body = ujson.Obj(
+      "path"        -> path,
+      "displayName" -> displayName,
+      "kind"        -> kind,
+      "grants"      -> ujson.Arr(grants.map { case (scope, id) => ujson.Obj("scope" -> scope, "id" -> id) }*)
+    )
+    expiresAt.foreach(value => body("expiresAt") = value)
+    post("/api/files/shares", body).map(value => Json.string(value, "shareId").getOrElse(""))
+
+  def revokeFileShare(shareId: String): Future[Unit] =
+    post(s"/api/files/shares/$shareId/revoke", ujson.Obj()).map(_ => ())
+
+  def browseShares(peerUser: String): Future[Vector[ShareInfo]] =
+    request("GET", s"/api/files/browse/$peerUser", None).map(Json.parseShares)
+
+  def browseDirectory(peerUser: String, shareId: String, path: String, cursor: Option[String]): Future[BrowseView] =
+    val query = s"?path=${java.net.URLEncoder.encode(path, "UTF-8")}" + cursor
+      .map(value => s"&cursor=${java.net.URLEncoder.encode(value, "UTF-8")}")
+      .getOrElse("")
+    request("GET", s"/api/files/browse/$peerUser/$shareId$query", None).map(Json.parseBrowse)
+
+  def startShareDownload(peerUser: String, shareId: String, path: String, expectedContentId: Option[String]): Future[String] =
+    val body = ujson.Obj("peerUser" -> peerUser, "shareId" -> shareId, "path" -> path)
+    expectedContentId.foreach(value => body("expectedContentId") = value)
+    post("/api/files/downloads", body).map(value => Json.string(value, "downloadId").getOrElse(""))
+
+  def fileStats(): Future[FileStats] =
+    request("GET", "/api/files/stats", None).map(Json.parseFileStats)
+
+  def mirrorConsents(): Future[Vector[ConsentInfo]] =
+    request("GET", "/api/files/consents", None).map(Json.parseConsents)
+
+  def answerConsent(id: String, decision: String): Future[Unit] =
+    post(s"/api/files/consents/$id", ujson.Obj("decision" -> decision)).map(_ => ())
+
+  def transferSummary(): Future[ujson.Value] =
+    request("GET", "/api/files/summary", None)
+
+  def reloadMessages(conversationId: String): Unit = loadMessages(conversationId)
+
   def search(query: String, limit: Int = 20): Future[SearchResults] =
     request("GET", s"/api/search?q=${java.net.URLEncoder.encode(query, "UTF-8")}&limit=$limit", None).map(Json.parseSearch)
 

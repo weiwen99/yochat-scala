@@ -5,7 +5,7 @@ import scala.scalajs.js
 import com.raquo.laminar.api.L.*
 
 enum View:
-  case Chat, Contacts, Devices
+  case Chat, Contacts, Devices, Files
 
 enum InviteTab:
   case Issued, Received

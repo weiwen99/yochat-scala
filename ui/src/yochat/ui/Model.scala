@@ -158,6 +158,52 @@ final case class PendingDeletion(conversationId: String, devicePub: String, seq:
 
 final case class ContactGroup(id: String, name: String, version: Long, members: Vector[String])
 
+final case class FileCard(
+  sendId: String,
+  displayName: String,
+  size: Long,
+  expiresAt: Long,
+  revision: Long,
+  status: String,
+  copy: Boolean,
+  direction: String,
+  readOnly: Boolean = false
+)
+
+final case class DownloadInfo(
+  downloadId: String,
+  contentId: String,
+  displayName: String,
+  size: Long,
+  receivedChunks: Int,
+  chunkCount: Int,
+  bytes: Long,
+  state: String,
+  error: Option[String],
+  sources: Int,
+  path: Option[String]
+)
+
+final case class ShareInfo(shareId: String, displayName: String, kind: String, status: String, size: Option[Long], expiresAt: Option[Long])
+
+final case class BrowseEntryView(name: String, isDir: Boolean, size: Long)
+final case class BrowseView(entries: Vector[BrowseEntryView], next: Option[String], skipped: Int)
+
+final case class FileStats(rejected: Long, queued: Long, activeTransfers: Vector[ActiveTransfer], consents: Vector[ConsentInfo])
+
+final case class ActiveTransfer(
+  transferId: String,
+  peerUser: String,
+  peerDevice: String,
+  bytes: Long,
+  rate: Long,
+  relativePath: String,
+  startedAt: Long,
+  network: String
+)
+
+final case class ConsentInfo(id: String, contentTag: String, requesterUser: String, requesterDevice: String, displayName: String, size: Long)
+
 final case class ChatMessage(
   id: Long,
   conversationId: String,
@@ -166,7 +212,8 @@ final case class ChatMessage(
   state: String,
   createdAt: Long,
   seq: Long,
-  quote: Option[QuoteRef] = None
+  quote: Option[QuoteRef] = None,
+  file: Option[FileCard] = None
 )
 
 object Json:
@@ -373,8 +420,101 @@ object Json:
       string(value, "state").getOrElse("received"),
       long(value, "createdAt").getOrElse(0L),
       long(value, "seq").getOrElse(0L),
-      field(value, "quote").flatMap(parseQuote)
+      field(value, "quote").flatMap(parseQuote),
+      field(value, "file").flatMap(parseFileCard)
     )
+
+  private def parseFileCard(value: Value): Option[FileCard] =
+    for
+      sendId <- string(value, "sendId")
+      name   <- string(value, "displayName")
+    yield FileCard(
+      sendId,
+      name,
+      long(value, "size").getOrElse(0L),
+      long(value, "expiresAt").getOrElse(0L),
+      long(value, "revision").getOrElse(0L),
+      string(value, "status").getOrElse("Active"),
+      bool(value, "copy").getOrElse(false),
+      string(value, "direction").getOrElse("Inbound"),
+      bool(value, "readOnly").getOrElse(false)
+    )
+
+  def parseDownloads(value: Value): Vector[DownloadInfo] =
+    arrayValue(value).flatMap { item =>
+      for
+        downloadId <- string(item, "downloadId")
+        state      <- string(item, "state")
+      yield DownloadInfo(
+        downloadId,
+        string(item, "contentId").getOrElse(""),
+        string(item, "displayName").getOrElse("文件"),
+        long(item, "size").getOrElse(0L),
+        int(item, "receivedChunks").getOrElse(0),
+        int(item, "chunkCount").getOrElse(0),
+        long(item, "bytes").getOrElse(0L),
+        state,
+        string(item, "error"),
+        int(item, "sources").getOrElse(1),
+        string(item, "path")
+      )
+    }
+
+  def parseShares(value: Value): Vector[ShareInfo] =
+    arrayValue(value).flatMap { item =>
+      for shareId <- string(item, "shareId")
+      yield ShareInfo(
+        shareId,
+        string(item, "displayName").getOrElse("共享"),
+        string(item, "kind").getOrElse("dir"),
+        string(item, "status").getOrElse("Active"),
+        long(item, "size"),
+        long(item, "expiresAt")
+      )
+    }
+
+  def parseBrowse(value: Value): BrowseView =
+    BrowseView(
+      array(value, "entries").map(item =>
+        BrowseEntryView(string(item, "name").getOrElse(""), bool(item, "isDir").getOrElse(false), long(item, "size").getOrElse(0L))
+      ),
+      string(value, "next"),
+      int(value, "skipped").getOrElse(0)
+    )
+
+  def parseFileStats(value: Value): FileStats =
+    val active = array(value, "activeTransfers").flatMap { item =>
+      for transferId <- string(item, "transferId")
+      yield ActiveTransfer(
+        transferId,
+        string(item, "peerUser").getOrElse(""),
+        string(item, "peerDevice").getOrElse(""),
+        long(item, "bytes").getOrElse(0L),
+        long(item, "rate").getOrElse(0L),
+        string(item, "relativePath").getOrElse(""),
+        long(item, "startedAt").getOrElse(0L),
+        string(item, "network").getOrElse("经中继 · 请求方地址不可见")
+      )
+    }
+    FileStats(
+      long(value, "rejected").getOrElse(0L),
+      long(value, "queued").getOrElse(0L),
+      active,
+      Vector.empty
+    )
+
+  def parseConsents(value: Value): Vector[ConsentInfo] =
+    arrayValue(value).flatMap { item =>
+      for id <- string(item, "id")
+      yield ConsentInfo(
+        id,
+        string(item, "contentTag").getOrElse(""),
+        string(item, "requesterUser").getOrElse(""),
+        string(item, "requesterDevice").getOrElse(""),
+        string(item, "displayName").getOrElse("文件"),
+        long(item, "size").getOrElse(0L)
+      )
+    }
 
   private def parseQuote(value: Value): Option[QuoteRef] =
     for

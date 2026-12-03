@@ -80,7 +80,7 @@ object ChatPanel:
         child.maybe <-- state.map { value =>
           value.conversations.find(_.id == conversationId).filter(_.waiting).map(_ => waitingLine())
         },
-        composer(api, draft, draftRevision, state, quote, send)
+        composer(api, ui, conversationId, draft, draftRevision, state, quote, send)
       ),
       ChatLedger(api, ui, conversationId)
     )
@@ -228,10 +228,114 @@ object ChatPanel:
           }
           .getOrElse(span()),
         if deleted then div(cls := "bubble deleted", "此消息已删除")
-        else div(cls            := "bubble", message.body),
+        else
+          message.file match
+            case Some(card) => fileNode(api, conversationId, message, card)
+            case None       => div(cls := "bubble", message.body),
         div(cls := "message-state", if own then stateLabel(message.state) else "")
       )
     )
+
+  private def fileNode(api: ApiClient, conversationId: String, message: ChatMessage, card: FileCard): HtmlElement =
+    val progress                       = Var(Option.empty[DownloadInfo])
+    val polling                        = Var(false)
+    def poll(downloadId: String): Unit =
+      api.fileDownloads().onComplete {
+        case Success(values) =>
+          values.find(_.downloadId == downloadId) match
+            case Some(info) if info.state == "running" =>
+              progress.set(Some(info))
+              js.timers.setTimeout(500)(poll(downloadId))
+            case Some(info)                            =>
+              progress.set(Some(info))
+              polling.set(false)
+              api.reloadMessages(conversationId)
+            case None                                  =>
+              polling.set(false)
+        case Failure(_)      => polling.set(false)
+      }
+    def download(): Unit               =
+      polling.set(true)
+      api.startFileDownload(message.id).onComplete {
+        case Success(id)   => progress.set(Some(DownloadInfo(id, "", card.displayName, card.size, 0, 0, 0L, "running", None, 1, None))); poll(id)
+        case Failure(fail) => polling.set(false); api.describeError(fail)
+      }
+    val expired                        = card.expiresAt > 0 && card.expiresAt <= js.Date.now().toLong
+    val own                            = card.direction == "Outbound"
+    div(
+      cls := "file-card",
+      div(
+        cls   := "file-head",
+        span(cls := "file-icon", "📄"),
+        div(
+          cls    := "file-copy",
+          span(cls := "file-name", card.displayName),
+          span(
+            cls    := "file-meta",
+            fileSize(card.size),
+            if card.copy then " · 独立副本" else " · 引用源文件",
+            if expired || card.status == "Expired" then " · 已过期"
+            else if card.status == "Revoked" then " · 已撤销"
+            else if card.expiresAt > 0 then s" · 剩余 ${remainingDays(card.expiresAt)} 天"
+            else ""
+          )
+        )
+      ),
+      if card.readOnly then div(cls := "file-note", "文件 · 在主力设备取回")
+      else
+        div(
+          cls                       := "file-actions",
+          if own then
+            div(
+              cls := "file-own-actions",
+              button(cls := "link-button", tpe := "button", onClick --> (_ => api.extendFileSend(message.id, conversationId, 7L)), "延长 7 天"),
+              button(cls := "link-button", tpe := "button", onClick --> (_ => api.extendFileSend(message.id, conversationId, 30L)), "延长 30 天"),
+              button(
+                cls      := "link-button danger",
+                tpe      := "button",
+                onClick --> (_ => if dom.window.confirm("撤销发送？之后新的取回会被拒绝；已取得的字节无法收回。") then api.revokeFileSend(message.id, conversationId)),
+                "撤销"
+              )
+            )
+          else if expired || card.status == "Revoked" then span(cls := "file-note", "该文件不再可取回")
+          else
+            div(
+              cls                                                   := "file-download",
+              child <-- progress.signal.map {
+                case Some(info) if info.state == "running"  =>
+                  val total = math.max(1L, info.size)
+                  div(cls := "file-progress", div(cls := "file-progress-bar", width := s"${(info.bytes * 100 / total).min(100)}%"))
+                case Some(info) if info.state == "complete" => span(cls := "file-note", "已保存")
+                case Some(info) if info.state == "failed"   => span(cls := "file-note error", s"下载失败：${info.error.getOrElse("")}")
+                case _                                      => span()
+              },
+              button(
+                cls := "primary-button small",
+                tpe := "button",
+                disabled <-- polling.signal,
+                onClick --> (_ => download()),
+                "下载"
+              ),
+              button(
+                cls := "link-button",
+                tpe := "button",
+                onClick --> (_ => progress.now().foreach(info => api.cancelFileDownload(info.downloadId))),
+                "取消"
+              )
+            )
+        )
+      ,
+      div(cls := "file-note", "只暴露显示名与相对路径 · 取回经中继")
+    )
+
+  private def fileSize(bytes: Long): String =
+    if bytes >= 1024L * 1024L * 1024L then f"${bytes.toDouble / (1024.0 * 1024.0 * 1024.0)}%.1f GiB"
+    else if bytes >= 1024L * 1024L then f"${bytes.toDouble / (1024.0 * 1024.0)}%.1f MiB"
+    else if bytes >= 1024L then f"${bytes.toDouble / 1024.0}%.1f KiB"
+    else s"$bytes B"
+
+  private def remainingDays(expiresAt: Long): Long =
+    math.max(0L, (expiresAt - js.Date.now().toLong) / (24L * 60L * 60L * 1000L))
 
   private def stateLabel(state: String): String =
     state match
@@ -249,14 +353,44 @@ object ChatPanel:
       span(cls := "waiting-dash")
     )
 
+  private def sendFile(api: ApiClient, ui: UiState, conversationId: String): Unit =
+    val path = Option(dom.window.prompt("文件绝对路径（桌面应用可直接引用；网页模式会复制一份）")).map(_.trim).filter(_.nonEmpty)
+    path.foreach { value =>
+      val copy    = dom.window.confirm("发送副本？\n确定：复制一份独立副本（占用额外本地空间）\n取消：引用原路径（仅桌面应用）")
+      val caption = Option(dom.window.prompt("说明文字（可留空）")).getOrElse("")
+      api.sendFile(conversationId, value, copy, 7L, caption).onComplete {
+        case Success(_)    => ()
+        case Failure(fail) => ui.failure(api.describeError(fail))
+      }
+    }
+
   private def composer(
     api: ApiClient,
+    ui: UiState,
+    conversationId: String,
     draft: Var[String],
     draftRevision: Var[Long],
     state: Signal[AppState],
     quote: Var[Option[(Long, String)]],
     send: () => Unit
   ): HtmlElement =
+    val picker = input(
+      tpe := "file",
+      cls := "hidden-file-input",
+      onChange --> { event =>
+        val input = event.target.asInstanceOf[dom.HTMLInputElement] // scalafix:ok DisableSyntax.asInstanceOf
+        Option(input.files.item(0)).foreach { file =>
+          api
+            .uploadFile(file)
+            .flatMap(path => api.sendFile(conversationId, path, copy = true, 7L, ""))
+            .onComplete {
+              case Success(_)    => ()
+              case Failure(fail) => ui.failure(api.describeError(fail))
+            }
+          input.value = ""
+        }
+      }
+    )
     div(
       cls := "composer",
       child.maybe <-- quote.signal.map(_.map { case (_, excerpt) =>
@@ -286,6 +420,16 @@ object ChatPanel:
           }
         ),
         button(
+          cls         := "attach-button",
+          aria.label  := "发送文件",
+          title       := "发送文件",
+          disabled <-- state.map(_.readOnly),
+          onClick --> (_ =>
+            if js.typeOf(js.Dynamic.global.yochat) == "undefined" then picker.ref.click()
+            else sendFile(api, ui, conversationId)
+          )
+        ),
+        button(
           cls         := "send-button",
           aria.label  := "发送",
           title       := "发送",
@@ -294,6 +438,7 @@ object ChatPanel:
           Icons("send")
         )
       ),
+      picker,
       div(
         cls := "composer-foot",
         span(
