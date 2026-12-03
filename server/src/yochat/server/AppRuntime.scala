@@ -75,12 +75,13 @@ final class AppRuntime private (
       case None        => IO.unit
     }
 
-  def sendMessage(
+  def setGroupBlock(groupId: ByteVector, user: Ed25519Public, blocked: Boolean): IO[Unit] =
+    ensureReady *> queue.offer(RuntimeCommand.App(AppEvent.SetGroupBlock(groupId, user, blocked))).void
+
+  def sendGroupMessage(
     conversationId: ByteVector,
-    body: String,
-    s2bEnabled: Boolean = false,
-    quote: Option[yochat.core.QuoteRef] = None,
-    file: Option[yochat.core.FileAttachment] = None
+    body: ByteVector,
+    group: yochat.core.GroupEnvelope
   ): IO[Long] =
     for
       _        <- ensureReady
@@ -91,7 +92,34 @@ final class AppRuntime private (
                   else IO.raiseError(new RuntimeError("send-rejected"))
       id       <- messageIds.updateAndGet(AppRuntime.nextId)
       nonce    <- random.nonce
-      event     = AppEvent.UserSend(id, conversationId, Crypto.text(body), nonce, clock.millis(), s2bEnabled, quote, file)
+      event     = AppEvent.UserSend(id, conversationId, body, nonce, clock.millis(), s2bEnabled = false, None, None, Some(group))
+      reply    <- Deferred[IO, Either[String, Long]]
+      accepted <- queue.tryOffer(RuntimeCommand.Send(id, event, reply))
+      _        <- if accepted then IO.unit else IO.raiseError(new RuntimeError("event-queue-full"))
+      outcome  <- reply.get.timeoutTo(30.seconds, IO.pure(Left("send-timeout"))) // scalafix:ok DisableSyntax.no-unsafe-get
+      _        <- outcome match
+                    case Right(_)     => IO.unit
+                    case Left(reason) => IO.raiseError(new RuntimeError(reason))
+    yield id
+
+  def sendMessage(
+    conversationId: ByteVector,
+    body: String,
+    s2bEnabled: Boolean = false,
+    quote: Option[yochat.core.QuoteRef] = None,
+    file: Option[yochat.core.FileAttachment] = None,
+    group: Option[yochat.core.GroupEnvelope] = None
+  ): IO[Long] =
+    for
+      _        <- ensureReady
+      current  <- AppRuntime.readRef(stateRef)
+      _        <- if current.outgoing.size >= AppLimits.MaxOutgoing then IO.raiseError(new RuntimeError("queue-full"))
+                  else IO.unit
+      _        <- if Application.canSend(current, conversationId) then IO.unit
+                  else IO.raiseError(new RuntimeError("send-rejected"))
+      id       <- messageIds.updateAndGet(AppRuntime.nextId)
+      nonce    <- random.nonce
+      event     = AppEvent.UserSend(id, conversationId, Crypto.text(body), nonce, clock.millis(), s2bEnabled, quote, file, group)
       reply    <- Deferred[IO, Either[String, Long]]
       accepted <- queue.tryOffer(RuntimeCommand.Send(id, event, reply))
       _        <- if accepted then IO.unit else IO.raiseError(new RuntimeError("event-queue-full"))
@@ -294,9 +322,10 @@ object AppRuntime:
     idleTimeoutMs: Long = 24L * 60L * 60L * 1_000L,
     queueCapacity: Int = 4_096,
     clock: Clock = Clock.systemUTC(),
-    onState: AppState => IO[Unit] = _ => IO.unit
+    onState: AppState => IO[Unit] = _ => IO.unit,
+    onGroupMessage: yochat.core.app.BufferedMessage => IO[Unit] = _ => IO.unit
   ): Resource[IO, AppRuntime] =
-    Resource.make(create(store, relay, idleTimeoutMs, queueCapacity, clock, onState, None))(_.close)
+    Resource.make(create(store, relay, idleTimeoutMs, queueCapacity, clock, onState, None, onGroupMessage))(_.close)
 
   /** Test-only seam: start from an explicit state while keeping the real writer, store and transport. Production always starts from
     * `AppStateRestore`.
@@ -308,9 +337,10 @@ object AppRuntime:
     idleTimeoutMs: Long = 24L * 60L * 60L * 1_000L,
     queueCapacity: Int = 4_096,
     clock: Clock = Clock.systemUTC(),
-    onState: AppState => IO[Unit] = _ => IO.unit
+    onState: AppState => IO[Unit] = _ => IO.unit,
+    onGroupMessage: yochat.core.app.BufferedMessage => IO[Unit] = _ => IO.unit
   ): Resource[IO, AppRuntime] =
-    Resource.make(create(store, relay, idleTimeoutMs, queueCapacity, clock, onState, Some(state)))(_.close)
+    Resource.make(create(store, relay, idleTimeoutMs, queueCapacity, clock, onState, Some(state), onGroupMessage))(_.close)
 
   private def create(
     store: Store,
@@ -319,7 +349,8 @@ object AppRuntime:
     queueCapacity: Int,
     clock: Clock,
     onState: AppState => IO[Unit],
-    initial: Option[AppState]
+    initial: Option[AppState],
+    onGroupMessage: yochat.core.app.BufferedMessage => IO[Unit]
   ): IO[AppRuntime] =
     for
       state           <- initial match
@@ -352,7 +383,8 @@ object AppRuntime:
                            store,
                            identity,
                            transport,
-                           (message, _) => FanoutService.sendForMessageRecord(store, relay, message).start.void
+                           (message, _) => FanoutService.sendForMessageRecord(store, relay, message).start.void,
+                           onGroupMessage
                          )
       loop            <- eventLoop(store, transport, queue, inboundBudget, stateRef, messageIds, random, executor, fatal, clock, onState).start
       inbound         <- relay.incoming

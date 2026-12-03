@@ -27,11 +27,12 @@ object AppStateRestore:
     for
       lock     <- store.lockGeneration
       snapshot <- store.snapshot
+      blocks   <- store.groupBlocks
       result   <- (lock, snapshot) match
                     case (Left(error), _)                   => IO.pure(Left(error))
                     case (_, Left(error))                   => IO.pure(Left(error))
                     case (Right(generation), Right(values)) =>
-                      fromSnapshot(store, generation, values) match
+                      fromSnapshot(store, generation, values, blocks.getOrElse(Map.empty)) match
                         case Left(error)  => IO.pure(Left(error))
                         case Right(state) =>
                           ordersFrom(store, values).flatMap {
@@ -54,7 +55,12 @@ object AppStateRestore:
                           }
     yield result
 
-  private def fromSnapshot(store: Store, generation: Long, snapshot: StoreSnapshot): Either[StorageError, AppState] =
+  private def fromSnapshot(
+    store: Store,
+    generation: Long,
+    snapshot: StoreSnapshot,
+    groupBlocks: Map[ByteVector, Set[Ed25519Public]]
+  ): Either[StorageError, AppState] =
     for
       userPrivate   <- store.identity.userPrivate.toRight(StorageError.InvalidArgument("primary_user_private"))
       contacts      <- contactsFrom(snapshot)
@@ -74,7 +80,8 @@ object AppStateRestore:
       conversations = conversations,
       invitations = invitations,
       outgoing = outgoing,
-      connection = ConnectionState.Offline
+      connection = ConnectionState.Offline,
+      groupBlocks = groupBlocks
     )
 
   private def ordersFrom(store: Store, snapshot: StoreSnapshot): IO[Either[StorageError, Map[ByteVector, OrderClock]]] =
@@ -211,7 +218,7 @@ object AppStateRestore:
     val rebuilt = snapshot.messages.values.flatten.foldLeft[Either[StorageError, Vector[OutgoingMessage]]](Right(Vector.empty)) {
       (acc, record) =>
         acc.flatMap { values =>
-          outgoingFromRecord(record, sessions, generation) match
+          outgoingFromRecord(record, sessions, generation, snapshot.groupMessages.get(record.id)) match
             case Left(error)    => Left(error)
             case Right(None)    => Right(values)
             case Right(Some(v)) => Right(values :+ v)
@@ -228,7 +235,8 @@ object AppStateRestore:
   private def outgoingFromRecord(
     record: MessageRecord,
     sessions: Map[yochat.core.SessionId, AppSession],
-    generation: Long
+    generation: Long,
+    groupMeta: Option[yochat.store.GroupMessageMeta]
   ): Either[StorageError, Option[OutgoingMessage]] =
     record.state match
       case MessageState.Received | MessageState.Delivered | MessageState.Deleted => Right(None)
@@ -254,7 +262,8 @@ object AppStateRestore:
                     wire = wire,
                     generation = generation,
                     state = if state == MessageState.Failed then OutgoingState.Failed else OutgoingState.Queued,
-                    attempts = record.attempts
+                    attempts = record.attempts,
+                    group = groupMeta.map(meta => yochat.core.GroupEnvelope(meta.groupId, meta.kind, meta.authorSeq))
                   )
                 )
               }

@@ -52,6 +52,7 @@ final class DeviceSyncService(
                         .filter { case (message, _) =>
                           !joinManifest.covers(ManifestKey(message.conversationId, message.authorPub, message.devicePub), message.seq)
                         }
+                        .filterNot { case (message, _) => value.groupMessages.contains(message.id) }
                         .take(MaxBatchMessages)
                       val base       = ujson.Obj(
                         "contacts"      -> ujson.Arr(contactRows.map(contactJson(_, blockedSet))*),

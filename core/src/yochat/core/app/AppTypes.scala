@@ -86,7 +86,8 @@ final case class OutgoingMessage(
   attempts: Int,
   order: Option[OrderStamp] = None,
   quote: Option[yochat.core.QuoteRef] = None,
-  file: Option[yochat.core.FileAttachment] = None
+  file: Option[yochat.core.FileAttachment] = None,
+  group: Option[yochat.core.GroupEnvelope] = None
 ):
 
   override def toString: String = s"OutgoingMessage(id=$id, seq=$seq, state=$state, attempts=$attempts)"
@@ -159,7 +160,8 @@ final case class BufferedMessage(
   wire: WireFrame,
   order: Option[OrderStamp] = None,
   quote: Option[yochat.core.QuoteRef] = None,
-  file: Option[yochat.core.FileDescriptor] = None
+  file: Option[yochat.core.FileDescriptor] = None,
+  group: Option[yochat.core.GroupEnvelope] = None
 ):
 
   override def toString: String = s"BufferedMessage(id=$id, seq=$seq)"
@@ -306,7 +308,8 @@ final case class AppState(
   rekeyWindowStartedAtMs: Long = 0L,
   rekeyWindowAttempts: Int = 0,
   order: Map[ByteVector, OrderClock] = Map.empty,
-  lateArrival: Option[LateArrival] = None
+  lateArrival: Option[LateArrival] = None,
+  groupBlocks: Map[ByteVector, Set[Ed25519Public]] = Map.empty
 ):
 
   override def toString: String =

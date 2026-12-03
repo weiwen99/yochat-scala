@@ -4,11 +4,10 @@ import org.typelevel.doobie.*
 import org.typelevel.doobie.free.connection as FC
 import org.typelevel.doobie.implicits.*
 
-/** Schema v8: S1–S4 plus the S5 file-transfer tables (ADR-0017 §5).
-  */
+/** Schema v9: S1–S5 plus the S6 group-chat tables (ADR-0018 §7, ADR-0019 §9). */
 private[store] object Schema:
 
-  val Version: Long = 8L
+  val Version: Long = 9L
 
   private val BaseTables = Vector("meta", "sessions", "messages", "contacts", "invitations", "conversations")
   private val V3Tables   = BaseTables ++ Vector("devices", "device_sync", "companion_messages")
@@ -27,6 +26,19 @@ private[store] object Schema:
       "mirror_contents",
       "mirror_registrations",
       "mirror_consents"
+    )
+
+  private val V9Tables =
+    V8Tables ++ Vector(
+      "groups",
+      "group_ops",
+      "group_invites",
+      "group_blocks",
+      "group_messages",
+      "group_received",
+      "group_author_clock",
+      "group_watermarks",
+      "group_join_baselines"
     )
 
   def initialize: ConnectionIO[Unit] =
@@ -86,6 +98,7 @@ private[store] object Schema:
       _ <- createV6Tables
       _ <- createV7Tables
       _ <- createV8Tables
+      _ <- createV9Tables
       _ <- sql"CREATE INDEX messages_conversation_order ON messages(conversation_id, author_pub, seq)".update.run
       _ <- sql"CREATE INDEX IF NOT EXISTS sessions_peer_user_id ON sessions(peer_user_pub, id)".update.run
       _ <- sql"CREATE INDEX messages_sync_seq ON messages(sync_seq)".update.run
@@ -104,10 +117,12 @@ private[store] object Schema:
                    case Some(5L) => v5TablesPresent.flatMap(_ => migrateFromFive)
                    case Some(6L) => v6TablesPresent.flatMap(_ => migrateFromSix)
                    case Some(7L) => v7TablesPresent.flatMap(_ => migrateFromSeven)
-                   case Some(8L) => v8TablesPresent
+                   case Some(8L) => v8TablesPresent.flatMap(_ => migrateFromEight)
+                   case Some(9L) => v9TablesPresent
                    case Some(_)  => abort(StorageError.UnsupportedSchema)
                    case None     => abort(StorageError.UnsupportedSchema)
       _       <- ensureV8Indexes
+      _       <- ensureV9Indexes
       lock    <- sql"SELECT value FROM meta WHERE key = 'lock-generation'".query[Long].option
       _       <- lock match
                    case Some(_) => FC.unit
@@ -247,6 +262,13 @@ private[store] object Schema:
   private def migrateFromSeven: ConnectionIO[Unit] =
     for
       _ <- createV8Tables
+      _ <- createV9Tables
+      _ <- writeMeta("schema_version", Version)
+    yield ()
+
+  private def migrateFromEight: ConnectionIO[Unit] =
+    for
+      _ <- createV9Tables
       _ <- writeMeta("schema_version", Version)
     yield ()
 
@@ -260,6 +282,106 @@ private[store] object Schema:
     requiredTableCount(V8Tables).flatMap { count =>
       if count == V8Tables.size.toLong then FC.unit else abort(StorageError.UnsupportedSchema)
     }
+
+  private def v9TablesPresent: ConnectionIO[Unit] =
+    requiredTableCount(V9Tables).flatMap { count =>
+      if count == V9Tables.size.toLong then FC.unit else abort(StorageError.UnsupportedSchema)
+    }
+
+  private def ensureV9Indexes: ConnectionIO[Unit] =
+    for
+      _ <- sql"CREATE INDEX IF NOT EXISTS group_ops_order ON group_ops(group_id, lamport, op_id)".update.run
+      _ <- sql"CREATE INDEX IF NOT EXISTS group_invites_group ON group_invites(group_id, direction)".update.run
+      _ <- sql"CREATE INDEX IF NOT EXISTS group_invites_peer ON group_invites(peer_user_pub, state)".update.run
+      _ <- sql"CREATE INDEX IF NOT EXISTS group_messages_group ON group_messages(group_id, author_seq, message_id)".update.run
+      _ <- sql"CREATE INDEX IF NOT EXISTS group_messages_author ON group_messages(group_id, author_pub, author_seq)".update.run
+      _ <-
+        sql"CREATE UNIQUE INDEX IF NOT EXISTS group_messages_inbound ON group_messages(group_id, author_pub, device_pub, author_seq) WHERE direction = 1".update.run
+      _ <- sql"CREATE INDEX IF NOT EXISTS group_received_message ON group_received(message_id)".update.run
+    yield ()
+
+  private def createV9Tables: ConnectionIO[Unit] =
+    for
+      _ <- sql"""CREATE TABLE IF NOT EXISTS groups (
+                 |  id BLOB PRIMARY KEY NOT NULL,
+                 |  owner_pub BLOB NOT NULL,
+                 |  sealed_name BLOB NOT NULL,
+                 |  version INTEGER NOT NULL,
+                 |  dissolved INTEGER NOT NULL,
+                 |  created_at INTEGER NOT NULL,
+                 |  updated_at INTEGER NOT NULL
+                 |)""".stripMargin.update.run
+      _ <- sql"""CREATE TABLE IF NOT EXISTS group_ops (
+                 |  group_id BLOB NOT NULL,
+                 |  op_id BLOB NOT NULL,
+                 |  author_pub BLOB NOT NULL,
+                 |  lamport INTEGER NOT NULL,
+                 |  sealed_op BLOB NOT NULL,
+                 |  created_at INTEGER NOT NULL,
+                 |  PRIMARY KEY (group_id, op_id)
+                 |)""".stripMargin.update.run
+      _ <- sql"CREATE INDEX IF NOT EXISTS group_ops_order ON group_ops(group_id, lamport, op_id)".update.run
+      _ <- sql"""CREATE TABLE IF NOT EXISTS group_invites (
+                 |  invite_id BLOB PRIMARY KEY NOT NULL,
+                 |  group_id BLOB NOT NULL,
+                 |  direction INTEGER NOT NULL,
+                 |  peer_user_pub BLOB NOT NULL,
+                 |  state INTEGER NOT NULL,
+                 |  sealed_meta BLOB NOT NULL,
+                 |  created_at INTEGER NOT NULL,
+                 |  updated_at INTEGER NOT NULL
+                 |)""".stripMargin.update.run
+      _ <- sql"CREATE INDEX IF NOT EXISTS group_invites_group ON group_invites(group_id, direction)".update.run
+      _ <- sql"CREATE INDEX IF NOT EXISTS group_invites_peer ON group_invites(peer_user_pub, state)".update.run
+      _ <- sql"""CREATE TABLE IF NOT EXISTS group_blocks (
+                 |  group_id BLOB NOT NULL,
+                 |  user_pub BLOB NOT NULL,
+                 |  created_at INTEGER NOT NULL,
+                 |  PRIMARY KEY (group_id, user_pub)
+                 |)""".stripMargin.update.run
+      _ <- sql"""CREATE TABLE IF NOT EXISTS group_messages (
+                 |  message_id INTEGER PRIMARY KEY NOT NULL,
+                 |  group_id BLOB NOT NULL,
+                 |  author_pub BLOB NOT NULL,
+                 |  device_pub BLOB NOT NULL,
+                 |  author_seq INTEGER NOT NULL,
+                 |  kind INTEGER NOT NULL,
+                 |  direction INTEGER NOT NULL,
+                 |  created_at INTEGER NOT NULL
+                 |)""".stripMargin.update.run
+      _ <- sql"CREATE INDEX IF NOT EXISTS group_messages_group ON group_messages(group_id, author_seq, message_id)".update.run
+      _ <- sql"CREATE INDEX IF NOT EXISTS group_messages_author ON group_messages(group_id, author_pub, author_seq)".update.run
+      _ <- sql"""CREATE UNIQUE INDEX IF NOT EXISTS group_messages_inbound
+                 |ON group_messages(group_id, author_pub, device_pub, author_seq) WHERE direction = 1""".stripMargin.update.run
+      _ <- sql"""CREATE TABLE IF NOT EXISTS group_received (
+                 |  group_id BLOB NOT NULL,
+                 |  author_pub BLOB NOT NULL,
+                 |  device_pub BLOB NOT NULL,
+                 |  author_seq INTEGER NOT NULL,
+                 |  message_id INTEGER NOT NULL,
+                 |  received_at INTEGER NOT NULL,
+                 |  PRIMARY KEY (group_id, author_pub, device_pub, author_seq)
+                 |)""".stripMargin.update.run
+      _ <- sql"CREATE INDEX IF NOT EXISTS group_received_message ON group_received(message_id)".update.run
+      _ <- sql"""CREATE TABLE IF NOT EXISTS group_author_clock (
+                 |  group_id BLOB NOT NULL,
+                 |  user_pub BLOB NOT NULL,
+                 |  next_seq INTEGER NOT NULL,
+                 |  PRIMARY KEY (group_id, user_pub)
+                 |)""".stripMargin.update.run
+      _ <- sql"""CREATE TABLE IF NOT EXISTS group_watermarks (
+                 |  group_id BLOB NOT NULL,
+                 |  user_pub BLOB NOT NULL,
+                 |  baseline_seq INTEGER NOT NULL,
+                 |  PRIMARY KEY (group_id, user_pub)
+                 |)""".stripMargin.update.run
+      _ <- sql"""CREATE TABLE IF NOT EXISTS group_join_baselines (
+                 |  group_id BLOB NOT NULL,
+                 |  member_pub BLOB NOT NULL,
+                 |  self_seq INTEGER NOT NULL,
+                 |  PRIMARY KEY (group_id, member_pub)
+                 |)""".stripMargin.update.run
+    yield ()
 
   private def createV8Tables: ConnectionIO[Unit] =
     for

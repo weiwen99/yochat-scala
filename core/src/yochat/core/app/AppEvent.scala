@@ -30,7 +30,8 @@ enum AppEvent:
     nowMs: Long,
     s2bEnabled: Boolean = false,
     quote: Option[yochat.core.QuoteRef] = None,
-    file: Option[yochat.core.FileAttachment] = None
+    file: Option[yochat.core.FileAttachment] = None,
+    group: Option[yochat.core.GroupEnvelope] = None
   )
   case PersistOutboundSucceeded(messageId: Long, generation: Long, nowMs: Long)
   case PersistOutboundFailed(messageId: Long, generation: Long, nowMs: Long)
@@ -57,6 +58,7 @@ enum AppEvent:
   )
   case SafetyVerified(userPub: Ed25519Public, nowMs: Long)
   case SetContactAlias(userPub: Ed25519Public, alias: Option[String])
+  case SetGroupBlock(groupId: ByteVector, userPub: Ed25519Public, blocked: Boolean)
   case SetContactNote(userPub: Ed25519Public, note: Option[String])
   case ContactDeleted(userPub: Ed25519Public, conversationId: ByteVector, keepHistory: Boolean)
 

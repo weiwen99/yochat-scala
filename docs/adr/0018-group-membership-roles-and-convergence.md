@@ -73,7 +73,7 @@
 
 ### 7. 存储与锁序
 
-Schema v9 新增七张表：
+Schema v9 新增八张表：
 
 | 表 | 列 | 说明 |
 | --- | --- | --- |
@@ -81,14 +81,16 @@ Schema v9 新增七张表：
 | `group_ops` | `group_id`、`op_id`、`author_pub`、`lamport`、`sealed_op`、`created_at`，PK `(group_id, op_id)` | `sealed_op` AAD = `"yochat-store/group-op/v1" \| group_id \| op_id`；索引 `(group_id, lamport, op_id)` |
 | `group_invites` | `invite_id` PK、`group_id`、`direction`、`peer_user_pub`、`state`、`sealed_meta`、`created_at`、`updated_at` | `sealed_meta` 含 op 快照与显示名；AAD = `"yochat-store/group-invite/v1" \| invite_id \| direction`；索引 `(group_id, direction)`、`(peer_user_pub, state)` |
 | `group_blocks` | `group_id`、`user_pub`、`created_at`，PK `(group_id, user_pub)` | 本群拉黑，只在本机 |
+| `group_messages` | `message_id` PK、`group_id`、`author_pub`、`device_pub`、`author_seq`、`kind`、`direction`、`created_at` | 群消息的明文路由元数据（替代 `messages` 上的三列）：`direction = 1` 的部分唯一索引保证入站逻辑键唯一；1:1 列表、搜索与删除以 `NOT EXISTS` 排除 |
 | `group_received` | `group_id`、`author_pub`、`device_pub`、`author_seq`、`message_id`、`received_at`，PK 四元组 | 入站群消息逻辑去重 |
 | `group_author_clock` | `group_id`、`user_pub`、`next_seq`，PK `(group_id, user_pub)` | 作者序号原子分配；先分配后逐成员写消息 |
-| `group_watermarks` | `group_id`、`user_pub`、`baseline_seq`，PK `(group_id, user_pub)` | 新成员加入时各作者的当前序号基线；缺口检测下限 = `max(baseline+1, minSeen)` |
+| `group_watermarks` | `group_id`、`user_pub`、`baseline_seq`，PK `(group_id, user_pub)` | 新成员加入时各作者的当前序号基线（含各作者已发出的最大 `authorSeq`，不分收发方向）；缺口检测下限 = `max(baseline+1, minSeen)` |
+| `group_join_baselines` | `group_id`、`member_pub`、`self_seq`，PK `(group_id, member_pub)` | 本实例观测到某成员加入时，自己已发出的最大 `authorSeq`。重发请求的下限以此为准；`INSERT OR IGNORE` 保留最早一次加入的基线 |
 
 锁序（写事务，接 ADR-0017）：
-`invitations → contacts → sessions → group_author_clock → messages → message_order → delivery_receipts → companion_messages → conversations → message_quotes → contact_groups → contact_group_members → groups → group_ops → group_invites → group_blocks → group_received → group_watermarks → file_sends → … → meta`。`group_author_clock` 先于 `messages`：分配在独立短事务完成，随后逐成员写消息；不与消息写事务交叉持有。
+`invitations → contacts → sessions → group_author_clock → messages → message_order → delivery_receipts → companion_messages → conversations → message_quotes → contact_groups → contact_group_members → groups → group_ops → group_invites → group_blocks → group_received → group_watermarks → group_join_baselines → file_sends → … → meta`。`group_author_clock` 先于 `messages`：分配在独立短事务完成，随后逐成员写消息；不与消息写事务交叉持有。
 
-- 群控制消息与群聊消息都先写 `messages`（带 `group_id`、`group_author_seq`、`group_kind`），同一事务再写 `group_received`（仅入站聊天）。
+- 群控制消息与群聊消息都先写 `messages`，同一事务再写 `group_messages`（路由元数据）；入站聊天再写 `group_received`（逻辑去重与补发基线）。采用独立元数据表而不是在 `messages` 上加三列：避免改热表的全部投影与索引，且能在 `direction = 1` 上建部分唯一索引；代价是所有 1:1 查询必须显式排除群行。
 - 成员变更在同一事务里先写 `groups` 快照、再写 `group_ops`、最后更新 `group_invites` 状态。
 - 群消息发送先在独立短事务取 `group_author_clock` 行（`INSERT … ON CONFLICT … RETURNING`），再逐收件人写消息；两者不在同一事务。序号已分配但发送全失败时该序号作废，不重发同一序号；接收方把它当作缺口，由缺口语义处理。
 

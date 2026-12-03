@@ -88,7 +88,8 @@ final class AppEffectExecutor(
   store: Store,
   identity: LocalIdentity,
   transport: AppTransport,
-  onOutboundPersisted: (MessageRecord, Long) => IO[Unit] = (_, _) => IO.unit
+  onOutboundPersisted: (MessageRecord, Long) => IO[Unit] = (_, _) => IO.unit,
+  onGroupMessage: BufferedMessage => IO[Unit] = _ => IO.unit
 ):
 
   def executeAll(effects: Vector[AppEffect]): IO[Either[AppExecutionError, Vector[Long]]] =
@@ -218,7 +219,8 @@ final class AppEffectExecutor(
                               MessageState.Pending,
                               message.attempts,
                               message.order,
-                              fileInsertOutbound(message, conversationRecord.peerUserPub)
+                              fileInsertOutbound(message, conversationRecord.peerUserPub),
+                              groupInsertOutbound(message)
                             )
                             .flatMap {
                               case Right(append) =>
@@ -238,7 +240,9 @@ final class AppEffectExecutor(
                                       .map(mapStore)
                                 quoted.flatMap {
                                   case Left(error) => IO.pure(Left(error))
-                                  case Right(_)    => onOutboundPersisted(append.message, lock).attempt.void.as(Right(()))
+                                  case Right(_)    =>
+                                    onOutboundPersisted(append.message, lock).attempt.void *>
+                                      message.group.fold(IO.unit)(_ => onGroupMessage(toBuffered(message))).attempt.void.as(Right(()))
                                 }
                               case Left(error)   => IO.pure(Left(AppExecutionError.StoreFailed(error)))
                             }
@@ -279,7 +283,8 @@ final class AppEffectExecutor(
                                                message.body,
                                                message.wire.bytes,
                                                message.order,
-                                               fileInsertInbound(message, session)
+                                               fileInsertInbound(message, session),
+                                               groupInsertInbound(message)
                                              )
                                            else
                                              store.appendInboundAndRetire(
@@ -294,7 +299,8 @@ final class AppEffectExecutor(
                                                message.wire.bytes,
                                                retired,
                                                message.order,
-                                               fileInsertInbound(message, session)
+                                               fileInsertInbound(message, session),
+                                               groupInsertInbound(message)
                                              )
                                           ).flatMap {
                                             case Left(error)   => IO.pure(Left(AppExecutionError.StoreFailed(error)))
@@ -313,6 +319,10 @@ final class AppEffectExecutor(
                                                       result.message.createdAt
                                                     )
                                                     .map(mapStore)
+                                          }.flatMap {
+                                            case Left(error) => IO.pure(Left(error))
+                                            case Right(_)    =>
+                                              message.group.fold(IO.unit)(_ => onGroupMessage(message)).attempt.void.as(Right(()))
                                           }
                     yield appended
     yield result
@@ -542,6 +552,40 @@ final class AppEffectExecutor(
         None
       )
     }
+
+  private def groupInsertOutbound(message: OutgoingMessage): Option[yochat.store.GroupMessageInsert] =
+    message.group.map(group =>
+      yochat.store.GroupMessageInsert(
+        group.groupId,
+        group.kind,
+        group.authorSeq,
+        yochat.store.GroupMessageDirection.Outbound
+      )
+    )
+
+  private def groupInsertInbound(message: BufferedMessage): Option[yochat.store.GroupMessageInsert] =
+    message.group.map(group =>
+      yochat.store.GroupMessageInsert(
+        group.groupId,
+        group.kind,
+        group.authorSeq,
+        yochat.store.GroupMessageDirection.Inbound
+      )
+    )
+
+  private def toBuffered(message: OutgoingMessage): BufferedMessage =
+    BufferedMessage(
+      message.id,
+      message.authorPub,
+      message.devicePub,
+      message.seq,
+      message.body,
+      message.wire,
+      message.order,
+      message.quote,
+      message.file.map(_.descriptor),
+      message.group
+    )
 
   private def ensureConversation(
     conversationId: ByteVector,

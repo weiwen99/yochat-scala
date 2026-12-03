@@ -112,6 +112,112 @@ final case class InvitationRecord(
 
   override def toString: String = s"InvitationRecord(version=$version, state=${data.state})"
 
+enum GroupMessageDirection:
+  case Inbound, Outbound
+
+object GroupMessageDirection:
+
+  def code(value: GroupMessageDirection): Int =
+    value match
+      case GroupMessageDirection.Inbound  => 1
+      case GroupMessageDirection.Outbound => 2
+
+  def fromCode(value: Int): Either[StorageError, GroupMessageDirection] =
+    value match
+      case 1 => Right(GroupMessageDirection.Inbound)
+      case 2 => Right(GroupMessageDirection.Outbound)
+      case _ => Left(StorageError.InvalidEnvelope)
+
+enum GroupInviteDirection:
+  case Incoming, Outgoing
+
+object GroupInviteDirection:
+
+  def code(value: GroupInviteDirection): Int =
+    value match
+      case GroupInviteDirection.Incoming => 1
+      case GroupInviteDirection.Outgoing => 2
+
+  def fromCode(value: Int): Either[StorageError, GroupInviteDirection] =
+    value match
+      case 1 => Right(GroupInviteDirection.Incoming)
+      case 2 => Right(GroupInviteDirection.Outgoing)
+      case _ => Left(StorageError.InvalidEnvelope)
+
+enum GroupInviteState:
+  case Pending, Accepted, Rejected, Expired
+
+object GroupInviteState:
+
+  def code(value: GroupInviteState): Int =
+    value match
+      case GroupInviteState.Pending  => 1
+      case GroupInviteState.Accepted => 2
+      case GroupInviteState.Rejected => 3
+      case GroupInviteState.Expired  => 4
+
+  def fromCode(value: Int): Either[StorageError, GroupInviteState] =
+    value match
+      case 1 => Right(GroupInviteState.Pending)
+      case 2 => Right(GroupInviteState.Accepted)
+      case 3 => Right(GroupInviteState.Rejected)
+      case 4 => Right(GroupInviteState.Expired)
+      case _ => Left(StorageError.InvalidEnvelope)
+
+final case class GroupRecord(
+  id: ByteVector,
+  name: String,
+  owner: yochat.core.Ed25519Public,
+  ops: Vector[yochat.core.GroupOp],
+  version: Long,
+  dissolved: Boolean,
+  createdAt: Long,
+  updatedAt: Long
+):
+
+  override def toString: String = s"GroupRecord(id=${id.toHex.take(8)}, ops=${ops.size}, version=$version, dissolved=$dissolved)"
+
+final case class GroupInviteRecord(
+  inviteId: ByteVector,
+  groupId: ByteVector,
+  direction: GroupInviteDirection,
+  peerUserPub: yochat.core.Ed25519Public,
+  state: GroupInviteState,
+  ops: Vector[yochat.core.GroupOp],
+  watermarks: Map[yochat.core.Ed25519Public, Long],
+  expiresAt: Long,
+  createdAt: Long,
+  updatedAt: Long
+):
+
+  override def toString: String =
+    s"GroupInviteRecord(direction=$direction, state=$state, ops=${ops.size})"
+
+final case class GroupMessageMeta(
+  messageId: Long,
+  groupId: ByteVector,
+  authorPub: yochat.core.Ed25519Public,
+  devicePub: yochat.core.Ed25519Public,
+  authorSeq: Long,
+  kind: yochat.core.GroupKind,
+  direction: GroupMessageDirection,
+  createdAt: Long
+):
+
+  override def toString: String = s"GroupMessageMeta(messageId=$messageId, kind=$kind, authorSeq=$authorSeq)"
+
+final case class GroupMessageRow(
+  meta: GroupMessageMeta,
+  body: ByteVector,
+  state: MessageState
+):
+
+  override def toString: String = s"GroupMessageRow(messageId=${meta.messageId}, authorSeq=${meta.authorSeq})"
+
+final case class GroupBlockRecord(groupId: ByteVector, userPub: yochat.core.Ed25519Public, createdAt: Long)
+
+final case class GroupMessageInsert(groupId: ByteVector, kind: yochat.core.GroupKind, authorSeq: Long, direction: GroupMessageDirection)
+
 final case class ConversationRecord(
   id: ByteVector,
   peerUserPub: Ed25519Public,
@@ -210,7 +316,8 @@ final case class StoreSnapshot(
   sessions: List[SessionRecord],
   conversations: List[ConversationRecord],
   messages: Map[ByteVector, List[MessageRecord]],
-  bindings: Set[ByteVector] = Set.empty
+  bindings: Set[ByteVector] = Set.empty,
+  groupMessages: Map[Long, GroupMessageMeta] = Map.empty
 )
 
 final case class HandshakeWrite(

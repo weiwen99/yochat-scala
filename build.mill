@@ -193,6 +193,21 @@ object server extends CommonModule with ScalafmtModule with ScalafixModule:
   }
 
   /** Three-process S5 mirror contract. */
+  /** S6 group chat: three processes, invite/accept, fanout, gap/resend, roles, removal, dissolve. */
+  def s6e2e(): Command[Unit] = Task.Command {
+    os.proc(
+      "java",
+      "-cp",
+      test.runClasspath().map(_.path).mkString(java.io.File.pathSeparator),
+      "yochat.server.e2e.S6E2E"
+    ).call(
+      cwd = moduleDir,
+      stdout = os.Inherit,
+      stderr = os.Inherit
+    )
+    ()
+  }
+
   def s5mirrore2e(): Command[Unit] = Task.Command {
     os.proc("java", "-cp", test.runClasspath().map(_.path).mkString(java.io.File.pathSeparator), "yochat.server.e2e.S5MirrorE2E").call(
       cwd = moduleDir,

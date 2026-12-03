@@ -95,6 +95,7 @@ object Shell:
         }
       ),
       child.maybe <-- ui.addFriend.signal.map(value => if value then Some(AddFriendDialog(api, ui)) else None),
+      child.maybe <-- ui.newChatGroup.signal.map(value => if value then Some(GroupPanel.CreateDialog(api, ui)) else None),
       child.maybe <-- ui.toast.signal.map(_.map(toast))
     )
 
@@ -151,7 +152,17 @@ object Shell:
             if value.readOnly then None
             else
               Some(
-                button(cls := "icon-button", aria.label := "添加联系人", title := "添加联系人", onClick --> (_ => ui.addFriend.set(true)), Icons("plus"))
+                div(
+                  cls := "list-head-actions",
+                  button(
+                    cls        := "icon-button",
+                    aria.label := "添加联系人",
+                    title      := "添加联系人",
+                    onClick --> (_ => ui.addFriend.set(true)),
+                    Icons("plus")
+                  ),
+                  button(cls   := "text-button", tpe := "button", onClick --> (_ => ui.newChatGroup.set(true)), "建群")
+                )
               )
           )
         ),
@@ -193,10 +204,55 @@ object Shell:
 
   private def conversationRows(api: ApiClient, ui: UiState): HtmlElement =
     div(child <-- api.state.signal.map { state =>
-      if state.conversations.isEmpty then emptyList(ui, state.readOnly)
+      if state.conversations.isEmpty && state.chatGroups.isEmpty && state.groupInvites.isEmpty then emptyList(ui, state.readOnly)
       else
         div(
           cls := "conversation-stack",
+          state.groupInvites.map { invite =>
+            div(
+              cls := "group-invite-row",
+              span(s"群邀请 · ${invite.inviter.take(8)}"),
+              button(
+                cls := "link-button small",
+                tpe := "button",
+                onClick --> (_ =>
+                  api.acceptChatGroupInvite(invite.inviteId).onComplete {
+                    case scala.util.Success(_)    => ui.notify("已接受邀请，等待群成员确认")
+                    case scala.util.Failure(fail) => ui.failure(api.describeError(fail))
+                  }
+                ),
+                "接受"
+              ),
+              button(
+                cls := "link-button small",
+                tpe := "button",
+                onClick --> (_ =>
+                  api.rejectChatGroupInvite(invite.inviteId).onComplete {
+                    case scala.util.Success(_)    => ()
+                    case scala.util.Failure(fail) => ui.failure(api.describeError(fail))
+                  }
+                ),
+                "拒绝"
+              )
+            )
+          },
+          state.chatGroups.map { group =>
+            button(
+              cls <-- api.activeChatGroup.signal.map(id => if id.contains(group.id) then "conversation-row on" else "conversation-row"),
+              onClick --> (_ => {
+                api.selectChatGroup(group.id)
+                ui.view.set(View.Chat)
+                ui.mobileList.set(false)
+              }),
+              span(cls := "avatar", group.name.take(1)),
+              span(
+                cls    := "conversation-copy",
+                span(cls := "conversation-name", group.name),
+                span(cls := "conversation-preview", s"${group.memberCount} 人" + (if group.dissolved then " · 已解散" else ""))
+              ),
+              span(cls := "conversation-time", formatTime(group.lastMessageAt))
+            )
+          },
           state.conversations.map { conversation =>
             val contact = state.contactFor(conversation)
             button(

@@ -28,7 +28,8 @@ private[store] object SnapshotRepository:
       bindings        <- sql"SELECT key FROM meta WHERE key LIKE 'binding/%'".query[String].to[List].map { keys =>
                            keys.flatMap(key => ByteVector.fromHex(key.stripPrefix("binding/"))).toSet
                          }
-    yield StoreSnapshot(contacts, invitations, sessions, conversations, messages, bindings)
+      groupMessages   <- GroupRepository.listAllMessageMetaProgram
+    yield StoreSnapshot(contacts, invitations, sessions, conversations, messages, bindings, groupMessages)
 
   private def ids(values: ConnectionIO[List[Array[Byte]]]): ConnectionIO[List[ByteVector]] =
     values.map(_.map(ByteVector.view))

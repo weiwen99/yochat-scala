@@ -50,6 +50,45 @@ final case class Conversation(
   buffered: Int
 )
 
+final case class ChatGroupMember(userPub: String, role: String, displayName: String)
+
+final case class ChatGroup(
+  id: String,
+  name: String,
+  owner: String,
+  selfRole: String,
+  memberCount: Int,
+  dissolved: Boolean,
+  lastMessageAt: Long,
+  members: Vector[ChatGroupMember]
+)
+
+final case class GroupChatMessage(
+  messageId: Long,
+  groupId: String,
+  author: String,
+  authorName: String,
+  device: String,
+  authorSeq: Long,
+  body: String,
+  state: String,
+  createdAt: Long,
+  mine: Boolean
+)
+
+final case class GroupEventView(kind: String, actor: String, target: String, role: String, name: String, at: Long)
+
+final case class GroupGap(author: String, device: String, seqs: Vector[Long], count: Int)
+
+final case class GroupView(
+  group: ChatGroup,
+  messages: Vector[GroupChatMessage],
+  events: Vector[GroupEventView],
+  gaps: Vector[GroupGap]
+)
+
+final case class GroupInvite(inviteId: String, groupId: String, inviter: String, expiresAt: Long, state: String)
+
 final case class Invitation(
   id: String,
   direction: String,
@@ -116,6 +155,8 @@ final case class AppState(
   blockedPeers: Vector[BlockedPeer] = Vector.empty,
   lateArrival: Option[LateArrival] = None,
   groups: Vector[ContactGroup] = Vector.empty,
+  chatGroups: Vector[ChatGroup] = Vector.empty,
+  groupInvites: Vector[GroupInvite] = Vector.empty,
   recoveryPending: Boolean = false,
   recoveryFilePresent: Boolean = false,
   recoveryRestored: Boolean = false
@@ -147,6 +188,8 @@ object AppState:
     blockedPeers = Vector.empty,
     lateArrival = None,
     groups = Vector.empty,
+    chatGroups = Vector.empty,
+    groupInvites = Vector.empty,
     recoveryPending = false,
     recoveryFilePresent = false,
     recoveryRestored = false
@@ -235,9 +278,90 @@ object Json:
       blockedPeers = array(value, "blockedPeers").flatMap(parseBlockedPeer),
       lateArrival = field(value, "lateArrival").flatMap(parseLateArrival),
       groups = array(value, "groups").flatMap(parseGroup),
+      chatGroups = array(value, "chatGroups").flatMap(parseChatGroup),
+      groupInvites = array(value, "groupInvites").flatMap(parseGroupInvite),
       recoveryPending = bool(value, "recoveryPending").getOrElse(false),
       recoveryFilePresent = bool(value, "recoveryFilePresent").getOrElse(false),
       recoveryRestored = bool(value, "recoveryRestored").getOrElse(false)
+    )
+
+  def parseGroupView(value: Value): GroupView =
+    GroupView(
+      group = field(value, "group").flatMap(parseChatGroup).getOrElse(ChatGroup("", "", "", "none", 0, false, 0L, Vector.empty)),
+      messages = array(value, "messages").flatMap(parseGroupMessage),
+      events = array(value, "events").flatMap(parseGroupEvent),
+      gaps = array(value, "gaps").flatMap(parseGroupGap)
+    )
+
+  private def parseChatGroup(value: Value): Option[ChatGroup] =
+    for
+      id   <- string(value, "id")
+      name <- string(value, "name")
+    yield ChatGroup(
+      id,
+      name,
+      string(value, "owner").getOrElse(""),
+      string(value, "selfRole").getOrElse("none"),
+      int(value, "memberCount").getOrElse(0),
+      bool(value, "dissolved").getOrElse(false),
+      long(value, "lastMessageAt").getOrElse(0L),
+      array(value, "members").flatMap { item =>
+        string(item, "userPub").map(user =>
+          ChatGroupMember(user, string(item, "role").getOrElse("member"), string(item, "displayName").getOrElse(user.take(8)))
+        )
+      }
+    )
+
+  private def parseGroupMessage(value: Value): Option[GroupChatMessage] =
+    for
+      id    <- long(value, "messageId")
+      group <- string(value, "groupId")
+      body  <- string(value, "body")
+    yield GroupChatMessage(
+      id,
+      group,
+      string(value, "author").getOrElse(""),
+      string(value, "authorName").getOrElse(""),
+      string(value, "device").getOrElse(""),
+      long(value, "authorSeq").getOrElse(0L),
+      body,
+      string(value, "state").getOrElse("received"),
+      long(value, "createdAt").getOrElse(0L),
+      bool(value, "mine").getOrElse(false)
+    )
+
+  private def parseGroupEvent(value: Value): Option[GroupEventView] =
+    string(value, "kind").map(kind =>
+      GroupEventView(
+        kind,
+        string(value, "actor").getOrElse(""),
+        string(value, "target").getOrElse(""),
+        string(value, "role").getOrElse(""),
+        string(value, "name").getOrElse(""),
+        long(value, "at").getOrElse(0L)
+      )
+    )
+
+  private def parseGroupGap(value: Value): Option[GroupGap] =
+    string(value, "author").map(author =>
+      GroupGap(
+        author,
+        string(value, "device").getOrElse(""),
+        array(value, "seqs").flatMap(item => item match { case ujson.Num(number) => Some(number.toLong); case _ => None }),
+        int(value, "count").getOrElse(0)
+      )
+    )
+
+  private def parseGroupInvite(value: Value): Option[GroupInvite] =
+    for
+      id    <- string(value, "inviteId")
+      group <- string(value, "groupId")
+    yield GroupInvite(
+      id,
+      group,
+      string(value, "inviter").getOrElse(""),
+      long(value, "expiresAt").getOrElse(0L),
+      string(value, "state").getOrElse("pending")
     )
 
   private def parseGroup(value: Value): Option[ContactGroup] =

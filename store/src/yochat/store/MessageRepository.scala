@@ -45,7 +45,8 @@ private[store] object MessageRepository:
     messageState: MessageState,
     attempts: Int = 0,
     order: Option[OrderStamp] = None,
-    file: Option[FileSendInsert] = None
+    file: Option[FileSendInsert] = None,
+    group: Option[GroupMessageInsert] = None
   ): IO[Either[StorageError, AppendResult]] =
     append(
       runtime,
@@ -62,7 +63,8 @@ private[store] object MessageRepository:
       attempts,
       Vector.empty,
       order,
-      file
+      file,
+      group
     )
 
   def appendInboundAndRetire(
@@ -78,7 +80,8 @@ private[store] object MessageRepository:
     wire: ByteVector,
     retired: Vector[(SessionId, CutoverRole, CutoverEvidence)],
     order: Option[OrderStamp] = None,
-    file: Option[FileSendInsert] = None
+    file: Option[FileSendInsert] = None,
+    group: Option[GroupMessageInsert] = None
   ): IO[Either[StorageError, AppendResult]] =
     append(
       runtime,
@@ -95,7 +98,8 @@ private[store] object MessageRepository:
       0,
       retired,
       order,
-      file
+      file,
+      group
     )
 
   def appendInbound(
@@ -110,7 +114,8 @@ private[store] object MessageRepository:
     body: ByteVector,
     wire: ByteVector,
     order: Option[OrderStamp] = None,
-    file: Option[FileSendInsert] = None
+    file: Option[FileSendInsert] = None,
+    group: Option[GroupMessageInsert] = None
   ): IO[Either[StorageError, AppendResult]] =
     append(
       runtime,
@@ -127,7 +132,8 @@ private[store] object MessageRepository:
       0,
       Vector.empty,
       order,
-      file
+      file,
+      group
     )
 
   private def append(
@@ -145,7 +151,8 @@ private[store] object MessageRepository:
     attempts: Int,
     retired: Vector[(SessionId, CutoverRole, CutoverEvidence)],
     order: Option[OrderStamp],
-    file: Option[FileSendInsert]
+    file: Option[FileSendInsert],
+    group: Option[GroupMessageInsert]
   ): IO[Either[StorageError, AppendResult]] =
     runtime.now.flatMap { now =>
       runtime.run {
@@ -183,22 +190,36 @@ private[store] object MessageRepository:
                 )}, $now, $attempts, $syncSeq)""".stripMargin.update.run
           _          <- Sql.changed(changed)
           messageId  <- sql"SELECT last_insert_rowid()".query[Long].unique
+          duplicate  <- group match
+                          case Some(value) if value.direction == GroupMessageDirection.Inbound =>
+                            GroupRepository.claimInbound(value, messageId, now, authorPub, devicePub)
+                          case _                                                               => FC.pure(None)
+          storedId    = duplicate.getOrElse(messageId)
+          _          <- if duplicate.isDefined then GroupRepository.deleteMessageRow(messageId) else FC.unit
           _          <- SessionRepository.writeHighWater(prepared)
-          _          <- if seq == 1L then Sql.writeMeta(Sql.bindingKey(conversationId), 1L) else FC.unit
-          _          <- MessageOrderRepository.write(
-                          LogicalKey(conversationId, devicePub, seq),
-                          order.getOrElse(OrderStamp.legacy(seq)),
-                          now
-                        )
+          _          <- if seq == 1L && duplicate.isEmpty then Sql.writeMeta(Sql.bindingKey(conversationId), 1L) else FC.unit
+          _          <- if duplicate.isDefined then FC.unit
+                        else
+                          MessageOrderRepository.write(
+                            LogicalKey(conversationId, devicePub, seq),
+                            order.getOrElse(OrderStamp.legacy(seq)),
+                            now
+                          )
           _          <- retired.foldLeft(FC.unit) { case (acc, (sessionId, role, evidence)) =>
                           acc.flatMap(_ => SessionRepository.retireProgram(runtime, sessionId, lock, role, evidence))
                         }
-          _          <- file match
-                          case None        => FC.unit
-                          case Some(value) => FileRepository.insertForMessage(runtime, value, messageId).void
+          _          <- if duplicate.isDefined then FC.unit
+                        else
+                          file match
+                            case None        => FC.unit
+                            case Some(value) => FileRepository.insertForMessage(runtime, value, messageId).void
+          _          <- group match
+                          case Some(value) if duplicate.isEmpty =>
+                            GroupRepository.insertMessageMeta(value, storedId, now, authorPub, devicePub)
+                          case _                                => FC.unit
         yield AppendResult(
           SessionRecord(state, prepared.nextVersion, lock, now),
-          MessageRecord(messageId, conversationId, state.sessionId, authorPub, devicePub, seq, body, wire, messageState, now, attempts, order)
+          MessageRecord(storedId, conversationId, state.sessionId, authorPub, devicePub, seq, body, wire, messageState, now, attempts, order)
         )
       }
     }
@@ -230,6 +251,7 @@ private[store] object MessageRepository:
         sql"""SELECT id, conversation_id, session_id, author_pub, device_pub, seq, body, wire, state, created_at, attempts
              |FROM messages
              |WHERE conversation_id = ${conversationId.toArray} AND author_pub = ${authorPub.bytes.toArray}
+             |  AND NOT EXISTS (SELECT 1 FROM group_messages gm WHERE gm.message_id = messages.id)
              |ORDER BY seq LIMIT $limit""".stripMargin
           .query[(Long, Array[Byte], Array[Byte], Array[Byte], Array[Byte], Long, Array[Byte], Array[Byte], Int, Long, Int)]
           .to[List]
@@ -272,6 +294,7 @@ private[store] object MessageRepository:
         sql"""SELECT id, conversation_id, session_id, author_pub, device_pub, seq, body, wire, state, created_at, attempts
              |FROM messages
              |WHERE conversation_id = ${conversationId.toArray}
+             |  AND NOT EXISTS (SELECT 1 FROM group_messages gm WHERE gm.message_id = messages.id)
              |ORDER BY id DESC LIMIT $limit""".stripMargin
           .query[(Long, Array[Byte], Array[Byte], Array[Byte], Array[Byte], Long, Array[Byte], Array[Byte], Int, Long, Int)]
           .to[List]
@@ -317,12 +340,15 @@ private[store] object MessageRepository:
         case None        =>
           sql"""SELECT id, conversation_id, session_id, author_pub, device_pub, seq, body, wire, state, created_at, attempts
                |FROM messages WHERE id <= (SELECT COALESCE(MAX(id), 0) FROM messages)
+               |  AND NOT EXISTS (SELECT 1 FROM group_messages gm WHERE gm.message_id = messages.id)
                |ORDER BY id DESC LIMIT $size""".stripMargin
             .query[Row]
             .to[List]
         case Some(value) =>
           sql"""SELECT id, conversation_id, session_id, author_pub, device_pub, seq, body, wire, state, created_at, attempts
-               |FROM messages WHERE id < $value ORDER BY id DESC LIMIT $size""".stripMargin
+               |FROM messages WHERE id < $value
+               |  AND NOT EXISTS (SELECT 1 FROM group_messages gm WHERE gm.message_id = messages.id)
+               |ORDER BY id DESC LIMIT $size""".stripMargin
             .query[Row]
             .to[List]
     // `truncated` means "the result set is incomplete": either the hit limit stopped the scan or the scan
@@ -592,6 +618,7 @@ private[store] object MessageRepository:
           rows      <- deleteCandidates(
                          sql"""SELECT id, conversation_id, session_id, author_pub, device_pub, seq, wire, state, created_at
                          |FROM messages WHERE conversation_id = ${conversationId.toArray} $afterFrag $beforeFrag
+                         |  AND NOT EXISTS (SELECT 1 FROM group_messages gm WHERE gm.message_id = messages.id)
                          |""".stripMargin
                        )
           result    <- applyDeletion(runtime, rows, propagate).map(_.getOrElse(DeleteOutcome(0, Vector.empty)))
@@ -609,6 +636,7 @@ private[store] object MessageRepository:
       val beforeFrag = beforeMs.map(value => fr"AND created_at <= $value").getOrElse(Fragment.empty)
       sql"""SELECT count(*), min(created_at), max(created_at) FROM messages
            |WHERE conversation_id = ${conversationId.toArray} AND state <> ${MessageState.code(MessageState.Deleted)} $afterFrag $beforeFrag
+           |  AND NOT EXISTS (SELECT 1 FROM group_messages gm WHERE gm.message_id = messages.id)
            |""".stripMargin.query[(Long, Option[Long], Option[Long])].unique.map { row =>
         DeletePreview(row._1.toInt, row._2, row._3)
       }

@@ -35,6 +35,9 @@ final class UiState:
   val deleteHistory: Var[Boolean]        = Var(false)
   val noteEditing: Var[Boolean]          = Var(false)
   val noteDraft: Var[String]             = Var("")
+  val newChatGroup: Var[Boolean]         = Var(false)
+  val chatGroupName: Var[String]         = Var("")
+  val chatGroupMembers: Var[Set[String]] = Var(Set.empty)
 
   def notify(message: String, kind: String = "info"): Unit =
     toast.set(Some(Toast(message, kind)))

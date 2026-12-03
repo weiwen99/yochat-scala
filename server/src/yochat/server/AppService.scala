@@ -33,6 +33,7 @@ enum ServiceError:
   case AlreadyUnlocked
   case SessionUnavailable
   case NotFound
+  case Forbidden(reason: String)
   case SendRefused(reason: String)
   case BadRequest(message: String)
   case StoreFailed(detail: String)
@@ -46,6 +47,7 @@ enum ServiceError:
       case AlreadyUnlocked       => "already-unlocked"
       case SessionUnavailable    => "session-unavailable"
       case NotFound              => "not-found"
+      case Forbidden(reason)     => s"forbidden:$reason"
       case SendRefused(reason)   => s"send-refused:$reason"
       case BadRequest(message)   => s"bad-request:$message"
       case StoreFailed(detail)   => s"store-failed:$detail"
@@ -58,6 +60,7 @@ final private[server] case class Running(
   pairing: DevicePairingService,
   scheduler: DeviceSyncScheduler,
   files: Option[yochat.files.FileService],
+  groups: Option[GroupService],
   release: IO[Unit]
 ):
 
@@ -138,7 +141,8 @@ final class AppService private (
             json         <- ApiJson.state(config, running.store, state, online, fatal, notification)
             result       <- json match
                               case Left(error)  => IO.pure(Left(ServiceError.StoreFailed(error.code)))
-                              case Right(value) => augmentRecovery(value, running.store).map(Right(_))
+                              case Right(value) =>
+                                augmentChatGroups(value, running).flatMap(rendered => augmentRecovery(rendered, running.store)).map(Right(_))
           yield result
       }
     }
@@ -165,7 +169,7 @@ final class AppService private (
                 notification <- value.runtime.lastNotification
                 json         <- ApiJson.state(config, value.store, appState, online, fatal, notification)
                 rendered     <- json match
-                                  case Right(result) => augmentRecovery(result, value.store)
+                                  case Right(result) => augmentChatGroups(result, value).flatMap(rendered => augmentRecovery(rendered, value.store))
                                   case Left(error)   => IO.pure(ApiJson.error(ServiceError.StoreFailed(error.code)))
               yield rendered
           }
@@ -385,6 +389,87 @@ final class AppService private (
             case Right(_)    => Right(ujson.Obj("member" -> false))
           }
     }
+
+  // ---- S6 chat groups -----------------------------------------------------------------------------------------
+
+  private def withChatGroup[A](action: GroupService => IO[Either[ServiceError, A]]): IO[Either[ServiceError, A]] =
+    withUnlockedEither { running =>
+      running.groups match
+        case Some(groups) => action(groups)
+        case None         => IO.pure(Left(ServiceError.BadRequest("group-face-unavailable")))
+    }
+
+  def chatGroupsJson: IO[Either[ServiceError, Value]] =
+    withChatGroup(_.listJson)
+
+  def chatGroupInvitesJson: IO[Either[ServiceError, Value]] =
+    withChatGroup(_.invites())
+
+  def createChatGroup(name: String, members: Vector[yochat.core.Ed25519Public]): IO[Either[ServiceError, Value]] =
+    withChatGroup(_.create(name, members).map(_.map(record => ujson.Obj("id" -> record.id.toHex, "name" -> record.name))))
+
+  def sendChatGroupMessage(groupId: ByteVector, body: String): IO[Either[ServiceError, Value]] =
+    withChatGroup(_.sendChat(groupId, body))
+
+  def chatGroupMessages(groupId: ByteVector, limit: Int): IO[Either[ServiceError, Value]] =
+    withChatGroup(_.messages(groupId, limit))
+
+  def inviteChatGroupMember(groupId: ByteVector, user: yochat.core.Ed25519Public): IO[Either[ServiceError, Value]] =
+    withChatGroup(_.invite(groupId, user).map(_.map(_ => ujson.Obj("invited" -> true))))
+
+  def acceptChatGroupInvite(inviteId: ByteVector): IO[Either[ServiceError, Value]] =
+    withChatGroup(_.acceptInvite(inviteId).map(_.map(_ => ujson.Obj("accepted" -> true))))
+
+  def rejectChatGroupInvite(inviteId: ByteVector): IO[Either[ServiceError, Value]] =
+    withChatGroup(_.rejectInvite(inviteId).map(_.map(_ => ujson.Obj("rejected" -> true))))
+
+  def removeChatGroupMember(groupId: ByteVector, user: yochat.core.Ed25519Public): IO[Either[ServiceError, Value]] =
+    withChatGroup(_.removeMember(groupId, user).map(_.map(_ => ujson.Obj("removed" -> true))))
+
+  def setChatGroupRole(groupId: ByteVector, user: yochat.core.Ed25519Public, role: String): IO[Either[ServiceError, Value]] =
+    role match
+      case "admin"  => withChatGroup(_.setRole(groupId, user, yochat.core.GroupRole.Admin).map(_.map(_ => ujson.Obj("role" -> role))))
+      case "member" => withChatGroup(_.setRole(groupId, user, yochat.core.GroupRole.Member).map(_.map(_ => ujson.Obj("role" -> role))))
+      case _        => IO.pure(Left(ServiceError.BadRequest("group:bad-role")))
+
+  def renameChatGroup(groupId: ByteVector, name: String): IO[Either[ServiceError, Value]] =
+    withChatGroup(_.rename(groupId, name).map(_.map(_ => ujson.Obj("renamed" -> true))))
+
+  def leaveChatGroup(groupId: ByteVector): IO[Either[ServiceError, Value]] =
+    withChatGroup(_.leave(groupId).map(_.map(_ => ujson.Obj("left" -> true))))
+
+  def dissolveChatGroup(groupId: ByteVector): IO[Either[ServiceError, Value]] =
+    withChatGroup(_.dissolve(groupId).map(_.map(_ => ujson.Obj("dissolved" -> true))))
+
+  def blockChatGroupMember(groupId: ByteVector, user: yochat.core.Ed25519Public): IO[Either[ServiceError, Value]] =
+    withChatGroup(_.block(groupId, user).map(_.map(_ => ujson.Obj("blocked" -> true))))
+
+  def unblockChatGroupMember(groupId: ByteVector, user: yochat.core.Ed25519Public): IO[Either[ServiceError, Value]] =
+    withChatGroup(_.unblock(groupId, user).map(_.map(_ => ujson.Obj("blocked" -> false))))
+
+  def requestChatGroupResend(
+    groupId: ByteVector,
+    author: yochat.core.Ed25519Public,
+    seqs: Vector[Long]
+  ): IO[Either[ServiceError, Value]] =
+    withChatGroup(_.requestResend(groupId, author, seqs).map(_.map(_ => ujson.Obj("requested" -> seqs.size))))
+
+  private def augmentChatGroups(value: Value, running: Running): IO[Value] =
+    running.groups match
+      case None         =>
+        IO.delay {
+          value.obj("chatGroups") = ujson.Arr()
+          value.obj("groupInvites") = ujson.Arr()
+          value
+        }
+      case Some(groups) =>
+        for
+          list    <- groups.listJson
+          invites <- groups.invites()
+        yield
+          value.obj("chatGroups") = list.getOrElse(ujson.Arr())
+          value.obj("groupInvites") = invites.getOrElse(ujson.Arr())
+          value
 
   private def groupJson(group: yochat.store.ContactGroupRecord): Value =
     ujson.Obj(
@@ -1291,19 +1376,39 @@ final class AppService private (
       (for
         pairing                       <- DevicePairingService.create(store)
         scheduler                     <- DeviceSyncScheduler.create(store, relay, IO.delay(hub.publish("state")))
+        groupRef                      <- Ref.of[IO, Option[GroupService]](None)
         runtime                       <- AppRuntime
                                            .start(
                                              store,
                                              relay,
                                              idleTimeoutMs = config.idleTimeoutMs,
-                                             onState = _ => IO.delay(hub.publish("state")) *> scheduler.notifyChange
+                                             onState = _ => IO.delay(hub.publish("state")) *> scheduler.notifyChange,
+                                             onGroupMessage = message =>
+                                               AppService
+                                                 .readRef(groupRef)
+                                                 .flatMap(_.fold(IO.unit)(_.handleInbound(message)))
+                                                 .attempt
+                                                 .void
+                                                 .start
+                                                 .void
                                            )
                                            .allocated
         (runtimeValue, releaseRuntime) = runtime
         files                         <- startFileService(store, relay).allocated
         (filesValue, releaseFiles)     = files
+        groups                        <- startGroupService(store, runtimeValue)
+        _                             <- groups.fold(IO.unit)(service => groupRef.set(Some(service)) *> service.reconcile())
         running                        =
-          Running(store, runtimeValue, relay, pairing, scheduler, filesValue, releaseRuntime *> releaseFiles *> releaseRelay *> releaseStore)
+          Running(
+            store,
+            runtimeValue,
+            relay,
+            pairing,
+            scheduler,
+            filesValue,
+            groups,
+            releaseRuntime *> releaseFiles *> releaseRelay *> releaseStore
+          )
         result                        <- running.runtime.state.attempt.flatMap {
                                            case Right(_)    => IO.pure(Right(running))
                                            case Left(error) => running.close.as(Left(ServiceError.RuntimeFailed(error.getClass.getSimpleName)))
@@ -1311,6 +1416,24 @@ final class AppService private (
       yield result)
         .handleErrorWith(error => releaseRelay *> releaseStore *> IO.pure(Left(ServiceError.RuntimeFailed(error.getClass.getSimpleName))))
     }
+
+  private def startGroupService(store: Store, runtime: AppRuntime): IO[Option[GroupService]] =
+    if store.identity.role != yochat.store.IdentityRole.Primary then IO.pure(None)
+    else
+      store.identity.userPrivate match
+        case None              => IO.pure(None)
+        case Some(userPrivate) =>
+          val identity = yochat.core.app.LocalIdentity(
+            yochat.core.Ed25519KeyPair(userPrivate, store.identity.userPublic),
+            yochat.core.Ed25519KeyPair(store.identity.devicePrivate, store.identity.devicePublic)
+          )
+          val gateway  = new GroupGateway:
+            def send(conversationId: ByteVector, body: ByteVector, envelope: yochat.core.GroupEnvelope): IO[Long] =
+              runtime.sendGroupMessage(conversationId, body, envelope)
+
+            def setBlock(groupId: ByteVector, userPub: yochat.core.Ed25519Public, blocked: Boolean): IO[Unit] =
+              runtime.setGroupBlock(groupId, userPub, blocked)
+          GroupService.create(store, gateway, identity, clock, IO.delay(hub.publish("state"))).map(Some(_))
 
   private def startFileService(
     store: Store,

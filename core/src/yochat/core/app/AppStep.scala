@@ -21,7 +21,7 @@ object Application:
 
   private def stepRaw(state: AppState, event: AppEvent): (AppState, Vector[AppEffect]) =
     event match
-      case AppEvent.Unlock(identity, nowMs, idleTimeoutMs)                                              =>
+      case AppEvent.Unlock(identity, nowMs, idleTimeoutMs)                                                  =>
         val deadline                = saturatingAdd(nowMs, math.max(0L, idleTimeoutMs))
         val current                 = state.lock.value
         val outgoing                = state.outgoing.map { case (id, value) => id -> value.copy(generation = current) }
@@ -51,13 +51,13 @@ object Application:
           resumed.copy(timers = resumed.timers ++ startedTimers(timerEffects)),
           pumpedEffects ++ timerEffects
         )
-      case AppEvent.Lock                                                                                =>
+      case AppEvent.Lock                                                                                    =>
         lock(state)
-      case AppEvent.IdleTimeout(nowMs)                                                                  =>
+      case AppEvent.IdleTimeout(nowMs)                                                                      =>
         state.idleDeadline match
           case Some(deadline) if nowMs >= deadline => lock(state)
           case _                                   => (state, Vector.empty)
-      case AppEvent.UserSend(messageId, conversationId, body, nonce, nowMs, s2bEnabled, quote, file)    =>
+      case AppEvent.UserSend(messageId, conversationId, body, nonce, nowMs, s2bEnabled, quote, file, group) =>
         if state.outgoing.size >= AppLimits.MaxOutgoing then (state, Vector(AppEffect.Notify(Notification.QueueFull)))
         else
           (for
@@ -79,7 +79,7 @@ object Application:
                   )
                   .toOption
               else None
-            envelope   <- outboundPayload(identity, contact, body, session.nextSeq, stamp, quote, file)
+            envelope   <- outboundPayload(identity, contact, body, session.nextSeq, stamp, quote, file, group)
             encrypted  <-
               Ratchet
                 .encryptUser(session.state, identity.device.publicKey, identity.device.privateKey, session.nextSeq, nonce, envelope)
@@ -101,7 +101,8 @@ object Application:
               attempts = 0,
               order = stamp,
               quote = quote,
-              file = file
+              file = file,
+              group = group
             )
             val nextSession         = session.copy(state = nextRatchet, nextSeq = session.nextSeq + 1L)
             val nextClock           = stamp.fold(clock)(value => clock.observe(value, identity.device.publicKey, session.nextSeq))
@@ -112,13 +113,13 @@ object Application:
             )
             (nextState, Vector(AppEffect.PersistOutbound(outgoing, nextSession)))
           ).getOrElse((state, Vector.empty))
-      case AppEvent.PersistOutboundSucceeded(messageId, generation, nowMs)                              =>
+      case AppEvent.PersistOutboundSucceeded(messageId, generation, nowMs)                                  =>
         matchOutgoing(state, messageId, generation, Set(OutgoingState.Persisting)) match
           case None        => (state, Vector.empty)
           case Some(value) =>
             val queued = value.copy(state = OutgoingState.Queued)
             pump(state.copy(outgoing = state.outgoing.updated(messageId, queued)), nowMs)
-      case AppEvent.PersistOutboundFailed(messageId, generation, _)                                     =>
+      case AppEvent.PersistOutboundFailed(messageId, generation, _)                                         =>
         matchOutgoing(state, messageId, generation, Set(OutgoingState.Persisting)) match
           case None        => (state, Vector.empty)
           case Some(value) =>
@@ -127,7 +128,7 @@ object Application:
               trimFailed(state.copy(outgoing = state.outgoing.updated(messageId, failed))),
               Vector(AppEffect.Notify(Notification.MessageFailed))
             )
-      case AppEvent.RecoverRebinds                                                                      =>
+      case AppEvent.RecoverRebinds                                                                          =>
         if !state.lock.isUnlocked then (state, Vector.empty)
         else
           val (next, effects) = state.sessions.values.toVector
@@ -171,7 +172,7 @@ object Application:
                   )
             }
           (next, effects)
-      case AppEvent.RecoverRetirements                                                                  =>
+      case AppEvent.RecoverRetirements                                                                      =>
         if !state.lock.isUnlocked then (state, Vector.empty)
         else
           val candidates = state.sessions.values.toVector
@@ -198,9 +199,9 @@ object Application:
               Vector(AppEffect.PersistHandshake(None, None, Vector.empty, None, None, retirement, Vector.empty)) ++
                 timers.map(AppEffect.CancelTimer.apply) ++ ancestorEffects
             )
-      case AppEvent.Pump(nowMs)                                                                         =>
+      case AppEvent.Pump(nowMs)                                                                             =>
         if !state.lock.isUnlocked then (state, Vector.empty) else pump(state, nowMs)
-      case AppEvent.RecoverRekey(oldSessionId, nonce, nowMs)                                            =>
+      case AppEvent.RecoverRekey(oldSessionId, nonce, nowMs)                                                =>
         if !state.lock.isUnlocked || state.connection != ConnectionState.Online then (state, Vector.empty)
         else if state.timers.keys.exists {
             case TimerId.Rekey(sessionId, RekeyTimerStage.Confirm)   => sessionId == oldSessionId
@@ -249,7 +250,7 @@ object Application:
                 )
               )).getOrElse((state, Vector.empty))
             case _                                                                                      => (state, Vector.empty)
-      case AppEvent.RekeyConfirmRetry(oldSessionId, nonce, nowMs)                                       =>
+      case AppEvent.RekeyConfirmRetry(oldSessionId, nonce, nowMs)                                           =>
         val armedConfirm = TimerId.Rekey(oldSessionId, RekeyTimerStage.Confirm)
         if !state.timers.contains(armedConfirm) then (state, Vector.empty)
         else if !state.lock.isUnlocked then (state.copy(timers = state.timers - armedConfirm), Vector.empty)
@@ -301,7 +302,7 @@ object Application:
                 )
               )).getOrElse((state, Vector.empty))
             case _                                                                                                                    => (state, Vector.empty)
-      case AppEvent.RebindOutgoing(messageId, newSessionId, nonce)                                      =>
+      case AppEvent.RebindOutgoing(messageId, newSessionId, nonce)                                          =>
         if !state.lock.isUnlocked then (state, Vector.empty)
         else
           (for
@@ -374,7 +375,7 @@ object Application:
               case Some(message) => failRebind(state, message)
               case None          => (state, Vector.empty)
           )
-      case AppEvent.DeleteOutgoing(messageId)                                                           =>
+      case AppEvent.DeleteOutgoing(messageId)                                                               =>
         state.outgoing.get(messageId) match
           case None        => (state, Vector.empty)
           case Some(value) =>
@@ -389,7 +390,7 @@ object Application:
               state.copy(outgoing = state.outgoing - messageId, timers = state.timers -- cancelled),
               cancelled.map(AppEffect.CancelTimer.apply)
             )
-      case AppEvent.SendSucceeded(messageId, generation)                                                =>
+      case AppEvent.SendSucceeded(messageId, generation)                                                    =>
         if state.connection != ConnectionState.Online || !state.lock.isUnlocked then (state, Vector.empty)
         else
           matchOutgoing(state, messageId, generation, Set(OutgoingState.InFlight, OutgoingState.Queued, OutgoingState.Sent)) match
@@ -408,7 +409,7 @@ object Application:
                   )
                 )
               )
-      case AppEvent.SendFailed(messageId, generation, nowMs)                                            =>
+      case AppEvent.SendFailed(messageId, generation, nowMs)                                                =>
         if state.connection != ConnectionState.Online || !state.lock.isUnlocked then (state, Vector.empty)
         else
           matchOutgoing(state, messageId, generation, Set(OutgoingState.InFlight, OutgoingState.Queued, OutgoingState.Sent)) match
@@ -417,12 +418,12 @@ object Application:
               val (next, effects) = retryOrFail(state, value, nowMs)
               val (pumped, more)  = pump(next, nowMs)
               (pumped, effects ++ more)
-      case AppEvent.TimerFired(timer, generation, nowMs)                                                =>
+      case AppEvent.TimerFired(timer, generation, nowMs)                                                    =>
         timerFired(state, timer, generation, nowMs)
-      case AppEvent.TimerFiredAt(timer, generation, nowMs, installationId)                              =>
+      case AppEvent.TimerFiredAt(timer, generation, nowMs, installationId)                                  =>
         if !state.timerInstallations.get(timer).contains(installationId) then (state, Vector.empty)
         else timerFired(state, timer, generation, nowMs)
-      case AppEvent.ConnectionChanged(online, nowMs)                                                    =>
+      case AppEvent.ConnectionChanged(online, nowMs)                                                        =>
         if !online then
           if state.connection == ConnectionState.Offline then (state, Vector.empty)
           else
@@ -452,7 +453,7 @@ object Application:
             pumped.copy(timers = pumped.timers ++ startedTimers(timers)),
             pumpedEffects ++ timers
           )
-      case AppEvent.InboundFrame(messageId, sessionId, frame, newDh, responseNonce, nowMs)              =>
+      case AppEvent.InboundFrame(messageId, sessionId, frame, newDh, responseNonce, nowMs)                  =>
         if !state.lock.isUnlocked then (state, Vector.empty)
         else
           state.sessions.get(sessionId) match
@@ -478,7 +479,7 @@ object Application:
                       receiveFailure(state, sessionId, value, error)
                     case Right(result)                                                                                 =>
                       receiveSuccess(state, messageId, sessionId, value, conversation, frame, result, responseNonce, nowMs)
-      case AppEvent.SafetyVerified(userPub, _)                                                          =>
+      case AppEvent.SafetyVerified(userPub, _)                                                              =>
         state.contacts.get(userPub) match
           case None          => (state, Vector.empty)
           case Some(contact) =>
@@ -490,21 +491,28 @@ object Application:
               sessions = updated.foldLeft(state.sessions)((map, session) => map.updated(session.state.sessionId, session))
             )
             (next, Vector(AppEffect.PersistSafetyVerified(userPub, verified = true)))
-      case AppEvent.SetContactAlias(userPub, alias)                                                     =>
+      case AppEvent.SetContactAlias(userPub, alias)                                                         =>
         state.contacts.get(userPub) match
           case None          => (state, Vector.empty)
           case Some(contact) =>
             val normalized = alias.flatMap(value => Text.normalize(value.trim, "contact_alias").toOption).filter(_.nonEmpty)
             val updated    = contact.copy(alias = normalized)
             (state.copy(contacts = state.contacts.updated(userPub, updated)), Vector(AppEffect.PersistContact(updated)))
-      case AppEvent.SetContactNote(userPub, note)                                                       =>
+      case AppEvent.SetGroupBlock(groupId, userPub, blocked)                                                =>
+        val current = state.groupBlocks.getOrElse(groupId, Set.empty)
+        val next    = if blocked then current + userPub else current - userPub
+        (
+          state.copy(groupBlocks = if next.isEmpty then state.groupBlocks - groupId else state.groupBlocks.updated(groupId, next)),
+          Vector.empty
+        )
+      case AppEvent.SetContactNote(userPub, note)                                                           =>
         state.contacts.get(userPub) match
           case None          => (state, Vector.empty)
           case Some(contact) =>
             val normalized = note.flatMap(value => Text.normalize(value.trim, "contact_note").toOption).filter(_.nonEmpty)
             val updated    = contact.copy(note = normalized)
             (state.copy(contacts = state.contacts.updated(userPub, updated)), Vector(AppEffect.PersistContact(updated)))
-      case AppEvent.ContactDeleted(userPub, conversationId, keepHistory)                                =>
+      case AppEvent.ContactDeleted(userPub, conversationId, keepHistory)                                    =>
         val sessions      =
           if keepHistory then state.sessions
           else state.sessions.filter { case (_, session) => session.state.peerUserPub != userPub }
@@ -527,7 +535,7 @@ object Application:
           ),
           Vector.empty
         )
-      case AppEvent.InvitationCreated(invitation, ephemeralPrivate, ratchetPrivate, expectedAccount, _) =>
+      case AppEvent.InvitationCreated(invitation, ephemeralPrivate, ratchetPrivate, expectedAccount, _)     =>
         val id     = invitation.fields.ephPub.bytes
         val record = AppInvitation(
           id,
@@ -540,7 +548,7 @@ object Application:
         )
         val next   = state.copy(invitations = state.invitations.updated(id, record))
         (next, Vector(AppEffect.PersistInvitation(record)))
-      case AppEvent.InvitationReceived(invitation, expectedAccount, _)                                  =>
+      case AppEvent.InvitationReceived(invitation, expectedAccount, _)                                      =>
         val id     = invitation.fields.ephPub.bytes
         val record = AppInvitation(
           id,
@@ -553,7 +561,7 @@ object Application:
         )
         val next   = state.copy(invitations = state.invitations.updated(id, record))
         (next, Vector(AppEffect.PersistInvitation(record)))
-      case AppEvent.ReplyCreated(invitationId, conversationId, result, nowMs)                           =>
+      case AppEvent.ReplyCreated(invitationId, conversationId, result, nowMs)                               =>
         state.invitations.get(invitationId) match
           case None                                                                                                            => (state, Vector.empty)
           case Some(invitation) if nowMs > invitation.expiresAt                                                                =>
@@ -606,7 +614,7 @@ object Application:
                 AppEffect.SendReply(invitationId, invitation.invitation.fields.devicePub, result.text)
               )
             )
-      case AppEvent.ReplyReceived(invitationId, conversationId, result, expectedAccount, nowMs)         =>
+      case AppEvent.ReplyReceived(invitationId, conversationId, result, expectedAccount, nowMs)             =>
         if !state.lock.isUnlocked then (state, Vector.empty)
         else
           state.invitations.get(invitationId) match
@@ -656,7 +664,7 @@ object Application:
                   )
                 )
               )
-      case AppEvent.ReplySent(invitationId)                                                             =>
+      case AppEvent.ReplySent(invitationId)                                                                 =>
         state.invitations.get(invitationId).filter(_.lifecycle == InvitationLifecycle.PendingReply) match
           case None    => (state, Vector.empty)
           case Some(_) =>
@@ -664,7 +672,7 @@ object Application:
               state.copy(invitations = state.invitations - invitationId, timers = state.timers - TimerId.Reply(invitationId)),
               Vector(AppEffect.CancelTimer(TimerId.Reply(invitationId)), AppEffect.DeleteInvitation(invitationId))
             )
-      case AppEvent.ReplySendFailed(invitationId, nowMs)                                                =>
+      case AppEvent.ReplySendFailed(invitationId, nowMs)                                                    =>
         state.invitations.get(invitationId).filter(_.lifecycle == InvitationLifecycle.PendingReply) match
           case None             => (state, Vector.empty)
           case Some(invitation) =>
@@ -682,7 +690,7 @@ object Application:
                 next.copy(timers = next.timers.updated(TimerId.Reply(invitationId), deadline)),
                 Vector(AppEffect.PersistInvitation(updated), AppEffect.StartTimer(TimerId.Reply(invitationId), deadline))
               )
-      case AppEvent.ResumeGap(conversationId, nonce, _)                                                 =>
+      case AppEvent.ResumeGap(conversationId, nonce, _)                                                     =>
         if state.connection != ConnectionState.Online || !state.lock.isUnlocked then (state, Vector.empty)
         else
           state.conversations.get(conversationId).flatMap(conversation => conversation.gapRequested.map(gap => (conversation, gap))) match
@@ -701,12 +709,12 @@ object Application:
                     ),
                     AppEffect.PersistSession(finalSession) +: effects
                   )
-      case AppEvent.RejectInvitation(invitationId)                                                      =>
+      case AppEvent.RejectInvitation(invitationId)                                                          =>
         (
           state.copy(invitations = state.invitations - invitationId, timers = state.timers - TimerId.Reply(invitationId)),
           Vector(AppEffect.CancelTimer(TimerId.Reply(invitationId)), AppEffect.DeleteInvitation(invitationId))
         )
-      case AppEvent.StartRekey(sessionId, r1, rekeyId, nonce, nowMs)                                    =>
+      case AppEvent.StartRekey(sessionId, r1, rekeyId, nonce, nowMs)                                        =>
         state.identity match
           case None                                    => (state, Vector.empty)
           case Some(identity) if state.lock.isUnlocked =>
@@ -747,7 +755,7 @@ object Application:
                         )
                       )
           case Some(_)                                 => (state, Vector.empty)
-      case AppEvent.RekeyRequestReceived(sessionId, request, r2, r2Next, nonce, nowMs)                  =>
+      case AppEvent.RekeyRequestReceived(sessionId, request, r2, r2Next, nonce, nowMs)                      =>
         state.identity match
           case None                                    => (state, Vector.empty)
           case Some(identity) if state.lock.isUnlocked =>
@@ -794,7 +802,7 @@ object Application:
                     )
                     (state.copy(sessions = sessions, timers = state.timers.updated(timer, deadline)), effects)
           case Some(_)                                 => (state, Vector.empty)
-      case AppEvent.RekeyAcceptReceived(sessionId, accept, confirmNonce, nowMs)                         =>
+      case AppEvent.RekeyAcceptReceived(sessionId, accept, confirmNonce, nowMs)                             =>
         state.identity match
           case None                                    => (state, Vector.empty)
           case Some(identity) if state.lock.isUnlocked =>
@@ -843,7 +851,7 @@ object Application:
                                 )
                               )
           case Some(_)                                 => (state, Vector.empty)
-      case AppEvent.RekeyConfirmReceived(newSessionId, frame, expected, responseNonce, newDh, nowMs)    =>
+      case AppEvent.RekeyConfirmReceived(newSessionId, frame, expected, responseNonce, newDh, nowMs)        =>
         state.identity match
           case None                                    => (state, Vector.empty)
           case Some(identity) if state.lock.isUnlocked =>
@@ -883,7 +891,7 @@ object Application:
                         oldIds.map(id => AppEffect.RebindPending(id, newSessionId))
                     )
           case Some(_)                                 => (state, Vector.empty)
-      case AppEvent.RekeyAckReceived(newSessionId, frame, expected, newDh, nowMs)                       =>
+      case AppEvent.RekeyAckReceived(newSessionId, frame, expected, newDh, nowMs)                           =>
         if !state.lock.isUnlocked then (state, Vector.empty)
         else
           state.sessions.get(newSessionId) match
@@ -1141,7 +1149,8 @@ object Application:
     seq: Long,
     order: Option[OrderStamp],
     quote: Option[yochat.core.QuoteRef],
-    file: Option[yochat.core.FileAttachment]
+    file: Option[yochat.core.FileAttachment],
+    group: Option[yochat.core.GroupEnvelope] = None
   ): Option[ByteVector] =
     val binding: Option[Option[DataBinding]] =
       if seq == 1L then
@@ -1152,7 +1161,7 @@ object Application:
             .map(safety => Some(DataBinding(contact.channelAccount, peer, safety.digits)))
         }
       else Some(None)
-    binding.flatMap(value => DataPayload.encode(DataPayload(value, body, order, quote, file.map(_.descriptor))).toOption)
+    binding.flatMap(value => DataPayload.encode(DataPayload(value, body, order, quote, file.map(_.descriptor), group)).toOption)
 
   private def matchOutgoing(
     state: AppState,
@@ -1390,9 +1399,15 @@ object Application:
                 frame,
                 payload.order,
                 payload.quote,
-                payload.file
+                payload.file,
+                payload.group
               )
             val inbound                        = conversation.accept(message)
+            val groupBlocked                   =
+              payload.group.exists(group =>
+                group.kind == GroupKind.Chat &&
+                  state.groupBlocks.getOrElse(group.groupId, Set.empty).contains(session.state.peerUserPub)
+              )
             val effectiveActive                =
               if firstData && inbound.disposition == InboundDisposition.Overflow then nextSession else active
             val (finalSession, controlEffects) =
@@ -1418,10 +1433,14 @@ object Application:
             val inboundEffects                 =
               inbound.disposition match
                 case InboundDisposition.Applied   =>
-                  if retired.nonEmpty then Vector(AppEffect.PersistInboundAndRetire(message, finalSession, retired))
+                  // A blocked group message is acknowledged and advances the ratchet, but is never stored or shown. The ratchet advance must
+                  // still be persisted, or later frames from the same author cannot be decrypted after a restart.
+                  if groupBlocked then Vector(AppEffect.PersistSession(finalSession))
+                  else if retired.nonEmpty then Vector(AppEffect.PersistInboundAndRetire(message, finalSession, retired))
                   else Vector(AppEffect.PersistInbound(message, finalSession))
                 case InboundDisposition.Buffered  =>
-                  if retired.nonEmpty then
+                  if groupBlocked then Vector(AppEffect.PersistSession(finalSession))
+                  else if retired.nonEmpty then
                     Vector(
                       AppEffect.PersistInboundAndRetire(message, finalSession, retired),
                       AppEffect.Notify(Notification.Waiting)

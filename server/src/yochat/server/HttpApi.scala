@@ -511,6 +511,170 @@ final class HttpApi private ():
                 case Right(sessionId) => completeResult(service.startRekey(sessionId).map(_.map(_ => ujson.Obj("ok" -> true))))
             }
           } ~
+          pathPrefix("chat-groups") {
+            pathEndOrSingleSlash {
+              get {
+                completeResult(service.chatGroupsJson)
+              } ~
+                post {
+                  entity(as[String]) { body =>
+                    withObject(body) { json =>
+                      (string(json, "name"), memberList(json)) match
+                        case (Right(name), Right(members)) => service.createChatGroup(name, members)
+                        case (Left(error), _)              => IO.pure(Left(error))
+                        case (_, Left(error))              => IO.pure(Left(error))
+                    }
+                  }
+                }
+            } ~
+              path("invites") {
+                get {
+                  completeResult(service.chatGroupInvitesJson)
+                }
+              } ~
+              path("invites" / Segment / "accept") { inviteRaw =>
+                post {
+                  completeResult(
+                    id(inviteRaw) match
+                      case Right(inviteId) => service.acceptChatGroupInvite(inviteId)
+                      case Left(error)     => IO.pure(Left(error))
+                  )
+                }
+              } ~
+              path("invites" / Segment / "reject") { inviteRaw =>
+                post {
+                  completeResult(
+                    id(inviteRaw) match
+                      case Right(inviteId) => service.rejectChatGroupInvite(inviteId)
+                      case Left(error)     => IO.pure(Left(error))
+                  )
+                }
+              } ~
+              path(Segment / "messages") { groupRaw =>
+                (get & parameter("limit".?)) { limitRaw =>
+                  completeResult(
+                    id(groupRaw) match
+                      case Right(groupId) =>
+                        service.chatGroupMessages(groupId, limitRaw.flatMap(_.toIntOption).getOrElse(200))
+                      case Left(error)    => IO.pure(Left(error))
+                  )
+                } ~
+                  post {
+                    entity(as[String]) { body =>
+                      withObject(body) { json =>
+                        (id(groupRaw), string(json, "body")) match
+                          case (Right(groupId), Right(text)) => service.sendChatGroupMessage(groupId, text)
+                          case (Left(error), _)              => IO.pure(Left(error))
+                          case (_, Left(error))              => IO.pure(Left(error))
+                      }
+                    }
+                  }
+              } ~
+              path(Segment / "invite") { groupRaw =>
+                post {
+                  entity(as[String]) { body =>
+                    withObject(body) { json =>
+                      (id(groupRaw), member(json, "userPub")) match
+                        case (Right(groupId), Right(member)) => service.inviteChatGroupMember(groupId, member)
+                        case (Left(error), _)                => IO.pure(Left(error))
+                        case (_, Left(error))                => IO.pure(Left(error))
+                    }
+                  }
+                }
+              } ~
+              path(Segment / "members" / "remove") { groupRaw =>
+                post {
+                  entity(as[String]) { body =>
+                    withObject(body) { json =>
+                      (id(groupRaw), member(json, "userPub")) match
+                        case (Right(groupId), Right(member)) => service.removeChatGroupMember(groupId, member)
+                        case (Left(error), _)                => IO.pure(Left(error))
+                        case (_, Left(error))                => IO.pure(Left(error))
+                    }
+                  }
+                }
+              } ~
+              path(Segment / "members" / "role") { groupRaw =>
+                post {
+                  entity(as[String]) { body =>
+                    withObject(body) { json =>
+                      (id(groupRaw), member(json, "userPub"), string(json, "role")) match
+                        case (Right(groupId), Right(member), Right(role)) => service.setChatGroupRole(groupId, member, role)
+                        case (Left(error), _, _)                          => IO.pure(Left(error))
+                        case (_, Left(error), _)                          => IO.pure(Left(error))
+                        case (_, _, Left(error))                          => IO.pure(Left(error))
+                    }
+                  }
+                }
+              } ~
+              path(Segment / "rename") { groupRaw =>
+                post {
+                  entity(as[String]) { body =>
+                    withObject(body) { json =>
+                      (id(groupRaw), string(json, "name")) match
+                        case (Right(groupId), Right(name)) => service.renameChatGroup(groupId, name)
+                        case (Left(error), _)              => IO.pure(Left(error))
+                        case (_, Left(error))              => IO.pure(Left(error))
+                    }
+                  }
+                }
+              } ~
+              path(Segment / "leave") { groupRaw =>
+                post {
+                  completeResult(
+                    id(groupRaw) match
+                      case Right(groupId) => service.leaveChatGroup(groupId)
+                      case Left(error)    => IO.pure(Left(error))
+                  )
+                }
+              } ~
+              path(Segment / "dissolve") { groupRaw =>
+                post {
+                  completeResult(
+                    id(groupRaw) match
+                      case Right(groupId) => service.dissolveChatGroup(groupId)
+                      case Left(error)    => IO.pure(Left(error))
+                  )
+                }
+              } ~
+              path(Segment / "block") { groupRaw =>
+                post {
+                  entity(as[String]) { body =>
+                    withObject(body) { json =>
+                      (id(groupRaw), member(json, "userPub")) match
+                        case (Right(groupId), Right(member)) => service.blockChatGroupMember(groupId, member)
+                        case (Left(error), _)                => IO.pure(Left(error))
+                        case (_, Left(error))                => IO.pure(Left(error))
+                    }
+                  }
+                }
+              } ~
+              path(Segment / "unblock") { groupRaw =>
+                post {
+                  entity(as[String]) { body =>
+                    withObject(body) { json =>
+                      (id(groupRaw), member(json, "userPub")) match
+                        case (Right(groupId), Right(member)) => service.unblockChatGroupMember(groupId, member)
+                        case (Left(error), _)                => IO.pure(Left(error))
+                        case (_, Left(error))                => IO.pure(Left(error))
+                    }
+                  }
+                }
+              } ~
+              path(Segment / "resend") { groupRaw =>
+                post {
+                  entity(as[String]) { body =>
+                    withObject(body) { json =>
+                      (id(groupRaw), member(json, "author"), seqList(json)) match
+                        case (Right(groupId), Right(author), Right(seqs)) => service.requestChatGroupResend(groupId, author, seqs)
+                        case (Left(error), _, _)                          => IO.pure(Left(error))
+                        case (_, Left(error), _)                          => IO.pure(Left(error))
+                        case (_, _, Left(error))                          => IO.pure(Left(error))
+                    }
+                  }
+                }
+              }
+          } ~
           pathPrefix("files") {
             path("upload") {
               post {
@@ -762,8 +926,44 @@ final class HttpApi private ():
       case ServiceError.WeakPassphrase | ServiceError.BadRequest(_)                          => StatusCodes.BadRequest
       case ServiceError.SendRefused(_)                                                       => StatusCodes.Conflict
       case ServiceError.AlreadyUnlocked                                                      => StatusCodes.Conflict
+      case ServiceError.Forbidden(_)                                                         => StatusCodes.Forbidden
       case ServiceError.NotFound                                                             => StatusCodes.NotFound
       case ServiceError.StoreFailed(_) | ServiceError.RuntimeFailed(_)                       => StatusCodes.InternalServerError
+
+  private def member(json: Value, name: String): Either[ServiceError, yochat.core.Ed25519Public] =
+    string(json, name)
+      .flatMap(value => ByteVector.fromHex(value).toRight(ServiceError.BadRequest(name)))
+      .flatMap(value => yochat.core.Ed25519Public.from(value).left.map(_ => ServiceError.BadRequest(name)))
+
+  private def memberList(json: Value): Either[ServiceError, Vector[yochat.core.Ed25519Public]] =
+    json.obj.get("members") match
+      case None                   => Right(Vector.empty)
+      case Some(ujson.Arr(items)) =>
+        items.toVector.foldLeft[Either[ServiceError, Vector[yochat.core.Ed25519Public]]](Right(Vector.empty)) { (acc, item) =>
+          acc.flatMap { values =>
+            item match
+              case ujson.Str(text) =>
+                ByteVector
+                  .fromHex(text)
+                  .toRight(ServiceError.BadRequest("members"))
+                  .flatMap(value => yochat.core.Ed25519Public.from(value).left.map(_ => ServiceError.BadRequest("members")))
+                  .map(member => values :+ member)
+              case _               => Left(ServiceError.BadRequest("members"))
+          }
+        }
+      case _                      => Left(ServiceError.BadRequest("members"))
+
+  private def seqList(json: Value): Either[ServiceError, Vector[Long]] =
+    json.obj.get("seqs") match
+      case Some(ujson.Arr(items)) =>
+        items.toVector.foldLeft[Either[ServiceError, Vector[Long]]](Right(Vector.empty)) { (acc, item) =>
+          acc.flatMap(values =>
+            item match
+              case ujson.Num(value) => Right(values :+ value.toLong)
+              case _                => Left(ServiceError.BadRequest("seqs"))
+          )
+        }
+      case _                      => Left(ServiceError.BadRequest("seqs"))
 
   private def id(value: String): Either[ServiceError, ByteVector] =
     ByteVector.fromHex(value) match

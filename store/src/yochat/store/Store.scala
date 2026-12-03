@@ -79,7 +79,8 @@ final class Store private[store] (
     messageState: MessageState,
     attempts: Int = 0,
     order: Option[yochat.core.s2.OrderStamp] = None,
-    file: Option[FileSendInsert] = None
+    file: Option[FileSendInsert] = None,
+    group: Option[GroupMessageInsert] = None
   ): IO[Either[StorageError, AppendResult]] =
     MessageRepository.appendOutbound(
       runtime,
@@ -95,7 +96,8 @@ final class Store private[store] (
       messageState,
       attempts,
       order,
-      file
+      file,
+      group
     )
 
   def appendInboundAndRetire(
@@ -110,7 +112,8 @@ final class Store private[store] (
     wire: ByteVector,
     retired: Vector[(SessionId, CutoverRole, CutoverEvidence)],
     order: Option[yochat.core.s2.OrderStamp] = None,
-    file: Option[FileSendInsert] = None
+    file: Option[FileSendInsert] = None,
+    group: Option[GroupMessageInsert] = None
   ): IO[Either[StorageError, AppendResult]] =
     MessageRepository.appendInboundAndRetire(
       runtime,
@@ -125,7 +128,8 @@ final class Store private[store] (
       wire,
       retired,
       order,
-      file
+      file,
+      group
     )
 
   def appendInbound(
@@ -139,7 +143,8 @@ final class Store private[store] (
     body: ByteVector,
     wire: ByteVector,
     order: Option[yochat.core.s2.OrderStamp] = None,
-    file: Option[FileSendInsert] = None
+    file: Option[FileSendInsert] = None,
+    group: Option[GroupMessageInsert] = None
   ): IO[Either[StorageError, AppendResult]] =
     MessageRepository.appendInbound(
       runtime,
@@ -153,7 +158,8 @@ final class Store private[store] (
       body,
       wire,
       order,
-      file
+      file,
+      group
     )
 
   def loadMessage(
@@ -839,6 +845,86 @@ final class Store private[store] (
     now: Long
   ): IO[Either[StorageError, Unit]] =
     ContactGroupRepository.merge(runtime, groups, now)
+
+  // ---- S6 group chat -------------------------------------------------------------------------------------------
+
+  def createGroup(record: GroupRecord): IO[Either[StorageError, Unit]] =
+    runtime.run(GroupRepository.createGroup(runtime, record))
+
+  def saveGroup(record: GroupRecord): IO[Either[StorageError, Unit]] =
+    runtime.run(GroupRepository.saveGroup(runtime, record))
+
+  def loadGroup(id: ByteVector): IO[Either[StorageError, GroupRecord]] =
+    GroupRepository.loadGroup(runtime, id)
+
+  def listGroups: IO[Either[StorageError, Vector[GroupRecord]]] =
+    GroupRepository.listGroups(runtime)
+
+  def appendGroupOp(op: yochat.core.GroupOp, now: Long): IO[Either[StorageError, Boolean]] =
+    GroupRepository.appendOp(runtime, op, now)
+
+  def syncGroupOps(groupId: ByteVector, ops: Vector[yochat.core.GroupOp], now: Long): IO[Either[StorageError, Option[GroupRecord]]] =
+    GroupRepository.syncOps(runtime, groupId, ops, now)
+
+  def groupNextAuthorSeq(groupId: ByteVector, user: Ed25519Public): IO[Either[StorageError, Long]] =
+    GroupRepository.nextAuthorSeq(runtime, groupId, user)
+
+  def groupWatermarks(groupId: ByteVector): IO[Either[StorageError, Map[Ed25519Public, Long]]] =
+    GroupRepository.readWatermarks(runtime, groupId)
+
+  def putGroupWatermarks(groupId: ByteVector, values: Map[Ed25519Public, Long]): IO[Either[StorageError, Unit]] =
+    GroupRepository.watermarks(runtime, groupId, values)
+
+  def groupMaxAuthorSeq(groupId: ByteVector, user: Ed25519Public): IO[Either[StorageError, Long]] =
+    GroupRepository.maxAuthorSeq(runtime, groupId, user)
+
+  def putGroupJoinBaselines(groupId: ByteVector, values: Map[Ed25519Public, Long]): IO[Either[StorageError, Unit]] =
+    runtime.run(GroupRepository.writeJoinBaselines(groupId, values))
+
+  def groupJoinBaselines(groupId: ByteVector): IO[Either[StorageError, Map[Ed25519Public, Long]]] =
+    GroupRepository.readJoinBaselines(runtime, groupId)
+
+  def listGroupMessages(groupId: ByteVector, limit: Int): IO[Either[StorageError, Vector[GroupMessageRow]]] =
+    GroupRepository.listGroupMessages(runtime, groupId, limit)
+
+  def listGroupAuthorSeqs(groupId: ByteVector): IO[Either[StorageError, Map[(Ed25519Public, Ed25519Public), Vector[Long]]]] =
+    GroupRepository.listAuthorSeqs(runtime, groupId)
+
+  def groupBlocks: IO[Either[StorageError, Map[ByteVector, Set[Ed25519Public]]]] =
+    GroupRepository.listBlocks(runtime)
+
+  def blockGroupPeer(groupId: ByteVector, user: Ed25519Public, now: Long): IO[Either[StorageError, Unit]] =
+    GroupRepository.block(runtime, groupId, user, now)
+
+  def unblockGroupPeer(groupId: ByteVector, user: Ed25519Public): IO[Either[StorageError, Unit]] =
+    GroupRepository.unblock(runtime, groupId, user)
+
+  def createGroupInvite(record: GroupInviteRecord): IO[Either[StorageError, Unit]] =
+    GroupRepository.createInvite(runtime, record)
+
+  def loadGroupInvite(inviteId: ByteVector): IO[Either[StorageError, GroupInviteRecord]] =
+    GroupRepository.loadInvite(runtime, inviteId)
+
+  def listGroupInvites(direction: GroupInviteDirection): IO[Either[StorageError, Vector[GroupInviteRecord]]] =
+    GroupRepository.listInvites(runtime, direction)
+
+  def updateGroupInviteState(inviteId: ByteVector, state: GroupInviteState, now: Long): IO[Either[StorageError, Boolean]] =
+    GroupRepository.updateInviteState(runtime, inviteId, state, now)
+
+  private[store] def claimGroupInbound(
+    insert: GroupMessageInsert,
+    messageId: Long,
+    now: Long,
+    author: Ed25519Public,
+    device: Ed25519Public
+  ): IO[Either[StorageError, Option[Long]]] =
+    runtime.run(GroupRepository.claimInbound(insert, messageId, now, author, device))
+
+  def groupMessageMeta(messageId: Long): IO[Either[StorageError, Option[GroupMessageMeta]]] =
+    GroupRepository.loadMessageMeta(runtime, messageId)
+
+  def listAllGroupMessageMeta: IO[Either[StorageError, Map[Long, GroupMessageMeta]]] =
+    GroupRepository.listAllMessageMeta(runtime)
 
   // ---- S5 file transfer ----------------------------------------------------------------------------------------
 

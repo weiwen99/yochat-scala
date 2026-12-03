@@ -12,9 +12,15 @@ object ChatPanel:
   def apply(api: ApiClient, ui: UiState): HtmlElement =
     div(
       cls := "chat-panel",
-      child <-- api.activeConversation.signal.map {
-        case None     => emptyChat(api, ui)
-        case Some(id) => conversation(api, ui, id)
+      child <-- api.activeChatGroup.signal.map {
+        case Some(id) => GroupPanel(api, ui, id)
+        case None     =>
+          div(
+            child <-- api.activeConversation.signal.map {
+              case None     => emptyChat(api, ui)
+              case Some(id) => conversation(api, ui, id)
+            }
+          )
       }
     )
 

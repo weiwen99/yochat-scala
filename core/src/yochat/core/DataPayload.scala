@@ -17,12 +17,17 @@ final case class QuoteRef(authorPub: Ed25519Public, devicePub: Ed25519Public, se
 
   override def toString: String = s"QuoteRef(seq=$seq, excerptBytes=${excerpt.length})"
 
+final case class GroupEnvelope(groupId: ByteVector, kind: GroupKind, authorSeq: Long):
+
+  override def toString: String = s"GroupEnvelope(kind=$kind, authorSeq=$authorSeq)"
+
 final case class DataPayload(
   binding: Option[DataBinding],
   body: ByteVector,
   order: Option[OrderStamp] = None,
   quote: Option[QuoteRef] = None,
-  file: Option[FileDescriptor] = None
+  file: Option[FileDescriptor] = None,
+  group: Option[GroupEnvelope] = None
 ):
 
   override def toString: String =
@@ -32,6 +37,7 @@ object DataPayload:
 
   val Version: Int            = 3
   val FileVersion: Int        = 4
+  val GroupVersion: Int       = 5
   val OrderVersion: Int       = 2
   val QuoteVersion: Int       = 3
   val LegacyVersion: Int      = 1
@@ -39,6 +45,7 @@ object DataPayload:
   val FlagsOrder: Int         = 2
   val FlagsQuote: Int         = 4
   val FlagsFile: Int          = 8
+  val FlagsGroup: Int         = 16
   val SafetyDigitsLength: Int = 39
   val MaxBodyBytes: Int       = 262_144
   val MaxExcerptBytes: Int    = 512
@@ -47,21 +54,39 @@ object DataPayload:
     for
       _       <- if payload.body.size <= MaxBodyBytes.toLong then Right(())
                  else Left(CoreError.InvalidLength("body", MaxBodyBytes, payload.body.size))
-      encoded <- payload.file match
-                   case Some(file) => encodeFile(payload, file)
-                   case None       =>
-                     if payload.quote.isDefined then encodeQuoted(payload)
-                     else
-                       payload.order match
-                         case None        =>
-                           payload.binding match
-                             case None        => Right(CanonicalWriter().u8(LegacyVersion).u8(0).bytes(payload.body).result)
-                             case Some(value) => encodeBinding(LegacyVersion, value, None, payload.body)
-                         case Some(order) =>
-                           payload.binding match
-                             case None        => Right(CanonicalWriter().u8(OrderVersion).u8(FlagsOrder).bytes(order.bytes).bytes(payload.body).result)
-                             case Some(value) => encodeBinding(OrderVersion, value, Some(order), payload.body)
+      encoded <- payload.group match
+                   case Some(group) => encodeGroup(payload, group)
+                   case None        =>
+                     payload.file match
+                       case Some(file) => encodeFile(payload, file)
+                       case None       =>
+                         if payload.quote.isDefined then encodeQuoted(payload)
+                         else
+                           payload.order match
+                             case None        =>
+                               payload.binding match
+                                 case None        => Right(CanonicalWriter().u8(LegacyVersion).u8(0).bytes(payload.body).result)
+                                 case Some(value) => encodeBinding(LegacyVersion, value, None, payload.body)
+                             case Some(order) =>
+                               payload.binding match
+                                 case None        =>
+                                   Right(CanonicalWriter().u8(OrderVersion).u8(FlagsOrder).bytes(order.bytes).bytes(payload.body).result)
+                                 case Some(value) => encodeBinding(OrderVersion, value, Some(order), payload.body)
     yield encoded
+
+  private def encodeGroup(payload: DataPayload, group: GroupEnvelope): Either[CoreError, ByteVector] =
+    for
+      _       <- if group.groupId.size == GroupOps.GroupIdLength.toLong then Right(())
+                 else Left(CoreError.InvalidLength("group_id", GroupOps.GroupIdLength, group.groupId.size))
+      _       <- if payload.order.isEmpty && payload.quote.isEmpty && payload.file.isEmpty then Right(())
+                 else Left(CoreError.InvalidEncoding)
+      _       <- if group.kind == GroupKind.Chat then validChatSeq(group.authorSeq) else validControlSeq(group.authorSeq)
+      binding <- payload.binding.map(value => encodeBindingOnly(value)).getOrElse(Right(ByteVector.empty))
+      flags    = FlagsGroup | (if payload.binding.isDefined then FlagsBinding else 0)
+      writer   = CanonicalWriter().u8(GroupVersion).u8(flags)
+      _        = if binding.nonEmpty then writer.fixed(binding)
+      _        = writer.fixed(group.groupId).u8(GroupKind.code(group.kind)).u64(group.authorSeq)
+    yield writer.bytes(payload.body).result
 
   private def encodeQuoted(payload: DataPayload): Either[CoreError, ByteVector] =
     payload.quote match
@@ -151,14 +176,17 @@ object DataPayload:
     for
       (version, r1) <- CanonicalReader(value).u8
       _             <-
-        if version == LegacyVersion || version == OrderVersion || version == Version || version == FileVersion then Right(())
+        if version == LegacyVersion || version == OrderVersion || version == Version || version == FileVersion ||
+          version == GroupVersion
+        then Right(())
         else Left(CoreError.InvalidVersion(version))
       (flags, r2)   <- r1.u8
       validFlags     =
         if version == LegacyVersion then flags == 0 || flags == FlagsBinding
         else if version == 2 then (flags & ~(FlagsBinding | FlagsOrder)) == 0
         else if version == 3 then (flags & ~(FlagsBinding | FlagsOrder | FlagsQuote)) == 0
-        else (flags & ~(FlagsBinding | FlagsOrder | FlagsQuote | FlagsFile)) == 0 && (flags & FlagsFile) != 0
+        else if version == FileVersion then (flags & ~(FlagsBinding | FlagsOrder | FlagsQuote | FlagsFile)) == 0 && (flags & FlagsFile) != 0
+        else (flags & ~(FlagsBinding | FlagsGroup)) == 0 && (flags & FlagsGroup) != 0
       _             <- if validFlags then Right(()) else Left(CoreError.InvalidEncoding)
       _             <- if (flags & FlagsQuote) != 0 && version != QuoteVersion && version != FileVersion then Left(CoreError.InvalidEncoding)
                        else Right(())
@@ -166,10 +194,11 @@ object DataPayload:
       quote         <- if (flags & FlagsQuote) != 0 then decodeQuote(r3) else Right((None, r3))
       file          <- if (flags & FlagsFile) != 0 then decodeFile(quote._2) else Right((None, quote._2))
       binding       <- if (flags & FlagsBinding) != 0 then decodeBinding(file._2) else Right((None, file._2))
-      (body, r4)    <- binding._2.bytes(MaxBodyBytes)
+      group         <- if version == GroupVersion then decodeGroup(binding._2) else Right((None, binding._2))
+      (body, r4)    <- group._2.bytes(MaxBodyBytes)
       _             <- r4.finish
       _             <- if version == LegacyVersion && order.isDefined then Left(CoreError.InvalidEncoding) else Right(())
-    yield DataPayload(binding._1, body, order, quote._1, file._1)
+    yield DataPayload(binding._1, body, order, quote._1, file._1, group._1)
 
   private def decodeOrder(
     flags: Int,
@@ -203,6 +232,22 @@ object DataPayload:
         case Right((descriptor, trailing)) =>
           if trailing.isEmpty then Right((Some(descriptor), rest)) else Left(CoreError.InvalidEncoding)
     }
+
+  private def validChatSeq(value: Long): Either[CoreError, Unit] =
+    if value >= 1L then Right(()) else Left(CoreError.InvalidEncoding)
+
+  private def validControlSeq(value: Long): Either[CoreError, Unit] =
+    if value == 0L then Right(()) else Left(CoreError.InvalidEncoding)
+
+  private def decodeGroup(reader: CanonicalReader): Either[CoreError, (Option[GroupEnvelope], CanonicalReader)] =
+    for
+      (groupId, r1)   <- reader.fixed(GroupOps.GroupIdLength)
+      _               <- if groupId.size == GroupOps.GroupIdLength.toLong then Right(()) else Left(CoreError.InvalidEncoding)
+      (kindCode, r2)  <- r1.u8
+      kind            <- GroupKind.fromCode(kindCode)
+      (authorSeq, r3) <- r2.u64
+      _               <- if kind == GroupKind.Chat then validChatSeq(authorSeq) else validControlSeq(authorSeq)
+    yield (Some(GroupEnvelope(groupId, kind, authorSeq)), r3)
 
   private def decodeBinding(reader: CanonicalReader): Either[CoreError, (Option[DataBinding], CanonicalReader)] =
     for

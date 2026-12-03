@@ -19,6 +19,8 @@ final class ApiClient:
   val notice: Var[Option[String]]                     = Var(None)
   val messages: Var[Vector[ChatMessage]]              = Var(Vector.empty)
   val activeConversation: Var[Option[String]]         = Var(None)
+  val activeChatGroup: Var[Option[String]]            = Var(None)
+  val groupView: Var[Option[GroupView]]               = Var(None)
   val selectedConversation: Var[Option[Conversation]] = Var(None)
   val selectedContact: Var[Option[Contact]]           = Var(None)
   val canSend: Var[Boolean]                           = Var(false)
@@ -63,8 +65,16 @@ final class ApiClient:
 
   def selectConversation(id: Option[String]): Unit =
     activeConversation.set(id)
+    activeChatGroup.set(None)
+    groupView.set(None)
     updateSelection(state.now())
     id.foreach(loadMessages)
+
+  def selectChatGroup(id: String): Unit =
+    activeChatGroup.set(Some(id))
+    activeConversation.set(None)
+    updateSelection(state.now())
+    loadGroupView(id)
 
   def loadSession(): Unit =
     val requestId = sessionRequestId.now() + 1L
@@ -314,6 +324,65 @@ final class ApiClient:
       value.obj.get("boundary").collect { case ujson.Str(text) => text }.getOrElse("none"),
       value.obj.get("cancelled").collect { case ujson.Num(number) => number.toInt }.getOrElse(0)
     )
+
+  def createChatGroup(name: String, members: Seq[String]): Future[Unit] =
+    post("/api/chat-groups", ujson.Obj("name" -> name, "members" -> ujson.Arr(members.map(ujson.Str.apply)*))).map(_ => loadSession())
+
+  def loadGroupView(groupId: String): Unit =
+    request("GET", s"/api/chat-groups/$groupId/messages?limit=200", None).onComplete {
+      case Success(value) => groupView.set(Some(Json.parseGroupView(value)))
+      case Failure(_)     => ()
+    }
+
+  def sendGroupMessage(groupId: String, body: String): Future[Unit] =
+    post(s"/api/chat-groups/$groupId/messages", ujson.Obj("body" -> body)).map { _ =>
+      loadGroupView(groupId)
+      ()
+    }
+
+  def inviteChatGroupMember(groupId: String, userPub: String): Future[Unit] =
+    post(s"/api/chat-groups/$groupId/invite", ujson.Obj("userPub" -> userPub)).map(_ => loadGroupView(groupId))
+
+  def acceptChatGroupInvite(inviteId: String): Future[Unit] =
+    post(s"/api/chat-groups/invites/$inviteId/accept", ujson.Obj()).map(_ => loadSession())
+
+  def rejectChatGroupInvite(inviteId: String): Future[Unit] =
+    post(s"/api/chat-groups/invites/$inviteId/reject", ujson.Obj()).map(_ => loadSession())
+
+  def removeChatGroupMember(groupId: String, userPub: String): Future[Unit] =
+    post(s"/api/chat-groups/$groupId/members/remove", ujson.Obj("userPub" -> userPub)).map(_ => loadGroupView(groupId))
+
+  def setChatGroupRole(groupId: String, userPub: String, role: String): Future[Unit] =
+    post(s"/api/chat-groups/$groupId/members/role", ujson.Obj("userPub" -> userPub, "role" -> role)).map(_ => loadGroupView(groupId))
+
+  def renameChatGroup(groupId: String, name: String): Future[Unit] =
+    post(s"/api/chat-groups/$groupId/rename", ujson.Obj("name" -> name)).map { _ =>
+      loadGroupView(groupId)
+      loadSession()
+    }
+
+  def leaveChatGroup(groupId: String): Future[Unit] =
+    post(s"/api/chat-groups/$groupId/leave", ujson.Obj()).map { _ =>
+      activeChatGroup.set(None)
+      groupView.set(None)
+      loadSession()
+    }
+
+  def dissolveChatGroup(groupId: String): Future[Unit] =
+    post(s"/api/chat-groups/$groupId/dissolve", ujson.Obj()).map { _ =>
+      loadGroupView(groupId)
+      loadSession()
+    }
+
+  def blockChatGroupMember(groupId: String, userPub: String): Future[Unit] =
+    post(s"/api/chat-groups/$groupId/block", ujson.Obj("userPub" -> userPub)).map(_ => loadGroupView(groupId))
+
+  def unblockChatGroupMember(groupId: String, userPub: String): Future[Unit] =
+    post(s"/api/chat-groups/$groupId/unblock", ujson.Obj("userPub" -> userPub)).map(_ => loadGroupView(groupId))
+
+  def requestGroupResend(groupId: String, author: String, seqs: Vector[Long]): Future[Unit] =
+    post(s"/api/chat-groups/$groupId/resend", ujson.Obj("author" -> author, "seqs" -> ujson.Arr(seqs.map(value => ujson.Num(value.toDouble))*)))
+      .map(_ => loadGroupView(groupId))
 
   def createGroup(name: String): Future[Unit] =
     post("/api/groups", ujson.Obj("name" -> name)).map(_ => loadSession())
