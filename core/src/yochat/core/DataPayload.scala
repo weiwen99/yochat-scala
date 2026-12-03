@@ -21,20 +21,24 @@ final case class DataPayload(
   binding: Option[DataBinding],
   body: ByteVector,
   order: Option[OrderStamp] = None,
-  quote: Option[QuoteRef] = None
+  quote: Option[QuoteRef] = None,
+  file: Option[FileDescriptor] = None
 ):
 
-  override def toString: String = s"DataPayload(binding=${binding.isDefined}, quote=${quote.isDefined}, bodyBytes=${body.size})"
+  override def toString: String =
+    s"DataPayload(binding=${binding.isDefined}, quote=${quote.isDefined}, file=${file.isDefined}, bodyBytes=${body.size})"
 
 object DataPayload:
 
   val Version: Int            = 3
+  val FileVersion: Int        = 4
   val OrderVersion: Int       = 2
   val QuoteVersion: Int       = 3
   val LegacyVersion: Int      = 1
   val FlagsBinding: Int       = 1
   val FlagsOrder: Int         = 2
   val FlagsQuote: Int         = 4
+  val FlagsFile: Int          = 8
   val SafetyDigitsLength: Int = 39
   val MaxBodyBytes: Int       = 262_144
   val MaxExcerptBytes: Int    = 512
@@ -43,17 +47,20 @@ object DataPayload:
     for
       _       <- if payload.body.size <= MaxBodyBytes.toLong then Right(())
                  else Left(CoreError.InvalidLength("body", MaxBodyBytes, payload.body.size))
-      encoded <- if payload.quote.isDefined then encodeQuoted(payload)
-                 else
-                   payload.order match
-                     case None        =>
-                       payload.binding match
-                         case None        => Right(CanonicalWriter().u8(LegacyVersion).u8(0).bytes(payload.body).result)
-                         case Some(value) => encodeBinding(LegacyVersion, value, None, payload.body)
-                     case Some(order) =>
-                       payload.binding match
-                         case None        => Right(CanonicalWriter().u8(OrderVersion).u8(FlagsOrder).bytes(order.bytes).bytes(payload.body).result)
-                         case Some(value) => encodeBinding(OrderVersion, value, Some(order), payload.body)
+      encoded <- payload.file match
+                   case Some(file) => encodeFile(payload, file)
+                   case None       =>
+                     if payload.quote.isDefined then encodeQuoted(payload)
+                     else
+                       payload.order match
+                         case None        =>
+                           payload.binding match
+                             case None        => Right(CanonicalWriter().u8(LegacyVersion).u8(0).bytes(payload.body).result)
+                             case Some(value) => encodeBinding(LegacyVersion, value, None, payload.body)
+                         case Some(order) =>
+                           payload.binding match
+                             case None        => Right(CanonicalWriter().u8(OrderVersion).u8(FlagsOrder).bytes(order.bytes).bytes(payload.body).result)
+                             case Some(value) => encodeBinding(OrderVersion, value, Some(order), payload.body)
     yield encoded
 
   private def encodeQuoted(payload: DataPayload): Either[CoreError, ByteVector] =
@@ -80,6 +87,36 @@ object DataPayload:
             .string(excerpt)
           if binding.nonEmpty then writer.bytes(binding)
           writer.bytes(payload.body).result
+
+  private def encodeFile(payload: DataPayload, file: FileDescriptor): Either[CoreError, ByteVector] =
+    for
+      encodedFile <- FileDescriptor.encode(file)
+      excerpt     <- payload.quote match
+                       case None        => Right("")
+                       case Some(quote) =>
+                         for
+                           normalized <- Text.normalize(quote.excerpt, "quote_excerpt")
+                           bytes      <- Text.encode(normalized)
+                           _          <- if bytes.size <= MaxExcerptBytes.toLong then Right(())
+                                         else Left(CoreError.InvalidLength("quote_excerpt", MaxExcerptBytes, bytes.size))
+                         yield normalized
+      binding     <- payload.binding.map(value => encodeBindingOnly(value)).getOrElse(Right(ByteVector.empty))
+      flags        = FlagsFile |
+                       (if payload.binding.isDefined then FlagsBinding else 0) |
+                       (if payload.order.isDefined then FlagsOrder else 0) |
+                       (if payload.quote.isDefined then FlagsQuote else 0)
+      writer       = CanonicalWriter().u8(FileVersion).u8(flags)
+      _            = payload.order.foreach(value => writer.bytes(value.bytes))
+      _            = payload.quote.foreach { quote =>
+                       writer
+                         .fixed(quote.authorPub.bytes)
+                         .fixed(quote.devicePub.bytes)
+                         .u64(quote.seq)
+                         .string(excerpt)
+                     }
+      _            = writer.bytes(encodedFile)
+      _            = if binding.nonEmpty then writer.fixed(binding)
+    yield writer.bytes(payload.body).result
 
   private def encodeBindingOnly(binding: DataBinding): Either[CoreError, ByteVector] =
     for
@@ -114,22 +151,25 @@ object DataPayload:
     for
       (version, r1) <- CanonicalReader(value).u8
       _             <-
-        if version == LegacyVersion || version == OrderVersion || version == Version then Right(())
+        if version == LegacyVersion || version == OrderVersion || version == Version || version == FileVersion then Right(())
         else Left(CoreError.InvalidVersion(version))
       (flags, r2)   <- r1.u8
       validFlags     =
         if version == LegacyVersion then flags == 0 || flags == FlagsBinding
         else if version == 2 then (flags & ~(FlagsBinding | FlagsOrder)) == 0
-        else (flags & ~(FlagsBinding | FlagsOrder | FlagsQuote)) == 0
+        else if version == 3 then (flags & ~(FlagsBinding | FlagsOrder | FlagsQuote)) == 0
+        else (flags & ~(FlagsBinding | FlagsOrder | FlagsQuote | FlagsFile)) == 0 && (flags & FlagsFile) != 0
       _             <- if validFlags then Right(()) else Left(CoreError.InvalidEncoding)
-      _             <- if (flags & FlagsQuote) != 0 && version != QuoteVersion then Left(CoreError.InvalidEncoding) else Right(())
+      _             <- if (flags & FlagsQuote) != 0 && version != QuoteVersion && version != FileVersion then Left(CoreError.InvalidEncoding)
+                       else Right(())
       (order, r3)   <- decodeOrder(flags, r2)
       quote         <- if (flags & FlagsQuote) != 0 then decodeQuote(r3) else Right((None, r3))
-      binding       <- if (flags & FlagsBinding) != 0 then decodeBinding(quote._2) else Right((None, quote._2))
+      file          <- if (flags & FlagsFile) != 0 then decodeFile(quote._2) else Right((None, quote._2))
+      binding       <- if (flags & FlagsBinding) != 0 then decodeBinding(file._2) else Right((None, file._2))
       (body, r4)    <- binding._2.bytes(MaxBodyBytes)
       _             <- r4.finish
       _             <- if version == LegacyVersion && order.isDefined then Left(CoreError.InvalidEncoding) else Right(())
-    yield DataPayload(binding._1, body, order, quote._1)
+    yield DataPayload(binding._1, body, order, quote._1, file._1)
 
   private def decodeOrder(
     flags: Int,
@@ -155,6 +195,14 @@ object DataPayload:
                          else Left(CoreError.InvalidLength("quote_excerpt", MaxExcerptBytes, encoded.size))
       _               <- if normalized == excerpt then Right(()) else Left(CoreError.InvalidEncoding)
     yield (Some(QuoteRef(author, device, seq, normalized)), r4)
+
+  private def decodeFile(reader: CanonicalReader): Either[CoreError, (Option[FileDescriptor], CanonicalReader)] =
+    reader.bytes(1024).flatMap { case (raw, rest) =>
+      FileDescriptor.decode(raw) match
+        case Left(error)                   => Left(error)
+        case Right((descriptor, trailing)) =>
+          if trailing.isEmpty then Right((Some(descriptor), rest)) else Left(CoreError.InvalidEncoding)
+    }
 
   private def decodeBinding(reader: CanonicalReader): Either[CoreError, (Option[DataBinding], CanonicalReader)] =
     for

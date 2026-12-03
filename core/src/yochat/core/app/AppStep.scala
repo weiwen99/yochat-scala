@@ -57,7 +57,7 @@ object Application:
         state.idleDeadline match
           case Some(deadline) if nowMs >= deadline => lock(state)
           case _                                   => (state, Vector.empty)
-      case AppEvent.UserSend(messageId, conversationId, body, nonce, nowMs, s2bEnabled, quote)          =>
+      case AppEvent.UserSend(messageId, conversationId, body, nonce, nowMs, s2bEnabled, quote, file)    =>
         if state.outgoing.size >= AppLimits.MaxOutgoing then (state, Vector(AppEffect.Notify(Notification.QueueFull)))
         else
           (for
@@ -79,7 +79,7 @@ object Application:
                   )
                   .toOption
               else None
-            envelope   <- outboundPayload(identity, contact, body, session.nextSeq, stamp, quote)
+            envelope   <- outboundPayload(identity, contact, body, session.nextSeq, stamp, quote, file)
             encrypted  <-
               Ratchet
                 .encryptUser(session.state, identity.device.publicKey, identity.device.privateKey, session.nextSeq, nonce, envelope)
@@ -100,7 +100,8 @@ object Application:
               state = OutgoingState.Persisting,
               attempts = 0,
               order = stamp,
-              quote = quote
+              quote = quote,
+              file = file
             )
             val nextSession         = session.copy(state = nextRatchet, nextSeq = session.nextSeq + 1L)
             val nextClock           = stamp.fold(clock)(value => clock.observe(value, identity.device.publicKey, session.nextSeq))
@@ -312,7 +313,7 @@ object Application:
             if isDirectPredecessor(state, message.sessionId, newSessionId)
             contact   <- state.contacts.get(session.state.peerUserPub)
             if relationshipUsable(contact)
-            envelope  <- outboundPayload(identity, contact, message.body, message.seq, message.order, message.quote)
+            envelope  <- outboundPayload(identity, contact, message.body, message.seq, message.order, message.quote, message.file)
             encrypted <-
               Ratchet.encryptUser(session.state, identity.device.publicKey, identity.device.privateKey, message.seq, nonce, envelope).toOption
           yield
@@ -1139,7 +1140,8 @@ object Application:
     body: ByteVector,
     seq: Long,
     order: Option[OrderStamp],
-    quote: Option[yochat.core.QuoteRef]
+    quote: Option[yochat.core.QuoteRef],
+    file: Option[yochat.core.FileAttachment]
   ): Option[ByteVector] =
     val binding: Option[Option[DataBinding]] =
       if seq == 1L then
@@ -1150,7 +1152,7 @@ object Application:
             .map(safety => Some(DataBinding(contact.channelAccount, peer, safety.digits)))
         }
       else Some(None)
-    binding.flatMap(value => DataPayload.encode(DataPayload(value, body, order, quote)).toOption)
+    binding.flatMap(value => DataPayload.encode(DataPayload(value, body, order, quote, file.map(_.descriptor))).toOption)
 
   private def matchOutgoing(
     state: AppState,
@@ -1387,7 +1389,8 @@ object Application:
                 payload.body,
                 frame,
                 payload.order,
-                payload.quote
+                payload.quote,
+                payload.file
               )
             val inbound                        = conversation.accept(message)
             val effectiveActive                =

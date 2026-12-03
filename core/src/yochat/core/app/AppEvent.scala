@@ -29,7 +29,8 @@ enum AppEvent:
     nonce: Nonce,
     nowMs: Long,
     s2bEnabled: Boolean = false,
-    quote: Option[yochat.core.QuoteRef] = None
+    quote: Option[yochat.core.QuoteRef] = None,
+    file: Option[yochat.core.FileAttachment] = None
   )
   case PersistOutboundSucceeded(messageId: Long, generation: Long, nowMs: Long)
   case PersistOutboundFailed(messageId: Long, generation: Long, nowMs: Long)
