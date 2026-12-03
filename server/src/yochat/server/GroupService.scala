@@ -337,8 +337,9 @@ final class GroupService private (
 
   private def sendChatTo(groupId: ByteVector, member: Ed25519Public, body: ByteVector, authorSeq: Long): IO[Either[String, Long]] =
     conversationFor(member).flatMap {
-      case None       => IO.pure(Left("unreachable"))
-      case Some(conv) =>
+      case Left(error)       => IO.pure(Left(error.code))
+      case Right(None)       => IO.pure(Left("unreachable"))
+      case Right(Some(conv)) =>
         gateway
           .send(conv, body, GroupEnvelope(groupId, GroupKind.Chat, authorSeq))
           .attempt
@@ -473,7 +474,7 @@ final class GroupService private (
                       case Right(Some(next)) =>
                         val (nextState, ignored) = GroupOps.foldTracked(next.ops)
                         if ignored.contains(op.opId) || !nextState.exists(_.members.contains(control.user)) then
-                          store.updateGroupInviteState(invite.inviteId, GroupInviteState.Rejected, now).void
+                          store.updateGroupInviteState(invite.inviteId, GroupInviteState.Failed, now).void
                         else
                           store.updateGroupInviteState(invite.inviteId, GroupInviteState.Accepted, now).void *>
                             recordJoinBaselines(invite.groupId, state.members.keySet, state.members.keySet + control.user) *>
@@ -582,13 +583,14 @@ final class GroupService private (
           for
             rowsResult   <- store.listGroupMessages(groupId, math.min(math.max(limit, 1), 1_000))
             blocksResult <- store.groupBlocks
-            global       <- store.blockedPeerSet
+            globalResult <- store.groupGlobalBlocks
             marksResult  <- store.groupWatermarks(groupId)
-            rendered     <- (rowsResult, blocksResult, marksResult) match
-                              case (Left(error), _, _)                          => IO.pure(Left(ServiceError.StoreFailed(error.code)))
-                              case (_, Left(error), _)                          => IO.pure(Left(ServiceError.StoreFailed(error.code)))
-                              case (_, _, Left(error))                          => IO.pure(Left(ServiceError.StoreFailed(error.code)))
-                              case (Right(values), Right(blocks), Right(marks)) =>
+            rendered     <- (rowsResult, blocksResult, globalResult, marksResult) match
+                              case (Left(error), _, _, _)                                      => IO.pure(Left(ServiceError.StoreFailed(error.code)))
+                              case (_, Left(error), _, _)                                      => IO.pure(Left(ServiceError.StoreFailed(error.code)))
+                              case (_, _, Left(error), _)                                      => IO.pure(Left(ServiceError.StoreFailed(error.code)))
+                              case (_, _, _, Left(error))                                      => IO.pure(Left(ServiceError.StoreFailed(error.code)))
+                              case (Right(values), Right(blocks), Right(global), Right(marks)) =>
                                 val chat = dedupe(values.filter(_.meta.kind == GroupKind.Chat))
                                 contactNames(chat.map(_.meta.authorPub).toSet ++ state.members.keySet).map {
                                   case Left(error)  => Left(ServiceError.StoreFailed(error.code))
@@ -645,20 +647,18 @@ final class GroupService private (
         case Right(_)    => gateway.setBlock(groupId, target, blocked = false).as(Right(()))
       }
 
-  /** A global block is the S4 `blocked_peers` row; the group merely gates who may set it from a group context. */
+  /** A group-global block is the dedicated `group_global_blocks` row (ADR-0020), not the S4 transport block, so the member's control messages
+    * still arrive; the group only gates who may set it from a group context.
+    */
   private def setGlobalBlock(groupId: ByteVector, target: Ed25519Public, blocked: Boolean): IO[Either[ServiceError, Unit]] =
     withGroup(groupId) { record =>
       fold(record) match
         case Some(state) if state.members.contains(userPub) =>
-          store.lockGeneration.flatMap {
-            case Left(error)  => IO.pure(Left(ServiceError.StoreFailed(error.code)))
-            case Right(value) =>
-              val changed =
-                if blocked then store.blockPeer(target, value) else store.unblockPeer(target, value)
-              changed.flatMap {
-                case Left(error) => IO.pure(Left(ServiceError.StoreFailed(error.code)))
-                case Right(_)    => gateway.setPeerBlock(target, blocked).as(Right(()))
-              }
+          val changed =
+            if blocked then store.blockGlobalGroupPeer(target, now) else store.unblockGlobalGroupPeer(target)
+          changed.flatMap {
+            case Left(error) => IO.pure(Left(ServiceError.StoreFailed(error.code)))
+            case Right(_)    => gateway.setGlobalGroupBlock(target, blocked).as(Right(()))
           }
         case _                                              => IO.pure(Left(ServiceError.Forbidden("group:not-member")))
     }
@@ -749,8 +749,9 @@ final class GroupService private (
 
   private def sendControl(to: Ed25519Public, groupId: ByteVector, kind: GroupKind, bytes: ByteVector): IO[Either[ServiceError, Unit]] =
     conversationFor(to).flatMap {
-      case None       => IO.pure(Left(ServiceError.SendRefused("unreachable")))
-      case Some(conv) =>
+      case Left(error)       => IO.pure(Left(ServiceError.StoreFailed(error.code)))
+      case Right(None)       => IO.pure(Left(ServiceError.SendRefused("unreachable")))
+      case Right(Some(conv)) =>
         gateway
           .send(conv, bytes, GroupEnvelope(groupId, kind, 0L))
           .attempt
@@ -760,18 +761,20 @@ final class GroupService private (
           }
     }
 
-  private def conversationFor(member: Ed25519Public): IO[Option[ByteVector]] =
+  private def conversationFor(member: Ed25519Public): IO[Either[StorageError, Option[ByteVector]]] =
     for
       conversations <- gateway.conversationsFor(member)
       devices       <- store.loadPeerDeviceList(member)
     yield devices match
       case Right(list)                    =>
-        list.entries.find(entry => entry.role == PeerDeviceRole.Primary && entry.revokedAt.isEmpty) match
-          case Some(entry) => conversations.find(_._1 == entry.devicePub).map(_._2)
-          case None        => None
+        val primary = list.entries.find(entry => entry.role == PeerDeviceRole.Primary && entry.revokedAt.isEmpty)
+        Right(primary.flatMap(entry => conversations.find(_._1 == entry.devicePub).map(_._2)))
       case Left(StorageError.NotFound(_)) =>
-        conversations.headOption.map(_._2) // no signed list: fall back to the contact's primary session
-      case Left(_)                        => None
+        // No signed list: only an unambiguous single conversation may stand in for the contact's primary device.
+        Right(conversations.distinct match
+          case Vector(only) => Some(only._2)
+          case _            => None)
+      case Left(error)                    => Left(error)
 
   private def contactNames(users: Set[Ed25519Public]): IO[Either[StorageError, Map[Ed25519Public, String]]] =
     store.listContacts.map {

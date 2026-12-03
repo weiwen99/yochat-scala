@@ -4,10 +4,10 @@ import org.typelevel.doobie.*
 import org.typelevel.doobie.free.connection as FC
 import org.typelevel.doobie.implicits.*
 
-/** Schema v9: S1–S5 plus the S6 group-chat tables (ADR-0018 §7, ADR-0019 §9). */
+/** Schema v10: S1–S5 plus the S6 group-chat tables (ADR-0018 §7, ADR-0019 §9, ADR-0020). */
 private[store] object Schema:
 
-  val Version: Long = 9L
+  val Version: Long = 10L
 
   private val BaseTables = Vector("meta", "sessions", "messages", "contacts", "invitations", "conversations")
   private val V3Tables   = BaseTables ++ Vector("devices", "device_sync", "companion_messages")
@@ -40,6 +40,8 @@ private[store] object Schema:
       "group_watermarks",
       "group_join_baselines"
     )
+
+  private val V10Tables = V9Tables :+ "group_global_blocks"
 
   def initialize: ConnectionIO[Unit] =
     for
@@ -99,6 +101,7 @@ private[store] object Schema:
       _ <- createV7Tables
       _ <- createV8Tables
       _ <- createV9Tables
+      _ <- createV10Tables
       _ <- sql"CREATE INDEX messages_conversation_order ON messages(conversation_id, author_pub, seq)".update.run
       _ <- sql"CREATE INDEX IF NOT EXISTS sessions_peer_user_id ON sessions(peer_user_pub, id)".update.run
       _ <- sql"CREATE INDEX messages_sync_seq ON messages(sync_seq)".update.run
@@ -110,17 +113,18 @@ private[store] object Schema:
     for
       version <- sql"SELECT value FROM meta WHERE key = 'schema_version'".query[Long].option
       _       <- version match
-                   case Some(1L) => baseTablesPresent.flatMap(_ => migrateFromOne)
-                   case Some(2L) => baseTablesPresent.flatMap(_ => migrateFromTwo)
-                   case Some(3L) => v3TablesPresent.flatMap(_ => migrateFromThree)
-                   case Some(4L) => v4TablesPresent.flatMap(_ => migrateFromFour)
-                   case Some(5L) => v5TablesPresent.flatMap(_ => migrateFromFive)
-                   case Some(6L) => v6TablesPresent.flatMap(_ => migrateFromSix)
-                   case Some(7L) => v7TablesPresent.flatMap(_ => migrateFromSeven)
-                   case Some(8L) => v8TablesPresent.flatMap(_ => migrateFromEight)
-                   case Some(9L) => v9TablesPresent
-                   case Some(_)  => abort(StorageError.UnsupportedSchema)
-                   case None     => abort(StorageError.UnsupportedSchema)
+                   case Some(1L)  => baseTablesPresent.flatMap(_ => migrateFromOne)
+                   case Some(2L)  => baseTablesPresent.flatMap(_ => migrateFromTwo)
+                   case Some(3L)  => v3TablesPresent.flatMap(_ => migrateFromThree)
+                   case Some(4L)  => v4TablesPresent.flatMap(_ => migrateFromFour)
+                   case Some(5L)  => v5TablesPresent.flatMap(_ => migrateFromFive)
+                   case Some(6L)  => v6TablesPresent.flatMap(_ => migrateFromSix)
+                   case Some(7L)  => v7TablesPresent.flatMap(_ => migrateFromSeven)
+                   case Some(8L)  => v8TablesPresent.flatMap(_ => migrateFromEight)
+                   case Some(9L)  => v9TablesPresent.flatMap(_ => migrateFromNine)
+                   case Some(10L) => v10TablesPresent
+                   case Some(_)   => abort(StorageError.UnsupportedSchema)
+                   case None      => abort(StorageError.UnsupportedSchema)
       _       <- ensureV8Indexes
       _       <- ensureV9Indexes
       lock    <- sql"SELECT value FROM meta WHERE key = 'lock-generation'".query[Long].option
@@ -263,12 +267,20 @@ private[store] object Schema:
     for
       _ <- createV8Tables
       _ <- createV9Tables
+      _ <- createV10Tables
       _ <- writeMeta("schema_version", Version)
     yield ()
 
   private def migrateFromEight: ConnectionIO[Unit] =
     for
       _ <- createV9Tables
+      _ <- createV10Tables
+      _ <- writeMeta("schema_version", Version)
+    yield ()
+
+  private def migrateFromNine: ConnectionIO[Unit] =
+    for
+      _ <- createV10Tables
       _ <- writeMeta("schema_version", Version)
     yield ()
 
@@ -286,6 +298,11 @@ private[store] object Schema:
   private def v9TablesPresent: ConnectionIO[Unit] =
     requiredTableCount(V9Tables).flatMap { count =>
       if count == V9Tables.size.toLong then FC.unit else abort(StorageError.UnsupportedSchema)
+    }
+
+  private def v10TablesPresent: ConnectionIO[Unit] =
+    requiredTableCount(V10Tables).flatMap { count =>
+      if count == V10Tables.size.toLong then FC.unit else abort(StorageError.UnsupportedSchema)
     }
 
   private def ensureV9Indexes: ConnectionIO[Unit] =
@@ -382,6 +399,15 @@ private[store] object Schema:
                  |  PRIMARY KEY (group_id, member_pub)
                  |)""".stripMargin.update.run
     yield ()
+
+  /** ADR-0020: a group-global block is separate from the S4 `blocked_peers` transport block, so a blocked member's membership control messages
+    * still arrive and the member set cannot diverge just because one member blocked another.
+    */
+  private def createV10Tables: ConnectionIO[Unit] =
+    sql"""CREATE TABLE IF NOT EXISTS group_global_blocks (
+         |  user_pub BLOB PRIMARY KEY NOT NULL,
+         |  created_at INTEGER NOT NULL
+         |)""".stripMargin.update.run.map(_ => ())
 
   private def createV8Tables: ConnectionIO[Unit] =
     for

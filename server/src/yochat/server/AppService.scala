@@ -465,7 +465,28 @@ final class AppService private (
       case _            => Left(ServiceError.BadRequest("group:bad-scope"))
 
   def deleteChatGroupHistory(groupId: ByteVector): IO[Either[ServiceError, Value]] =
-    withChatGroup(_.deleteHistory(groupId).map(_.map(_ => ujson.Obj("deleted" -> true))))
+    withUnlockedEither { running =>
+      running.groups match
+        case None         => IO.pure(Left(ServiceError.BadRequest("group-face-unavailable")))
+        case Some(groups) =>
+          for
+            outgoing <- running.runtime.groupOutgoing(groupId)
+            _        <- outgoing.foldLeft(IO.unit) { (acc, id) =>
+                          acc *> running.runtime.submit(AppEvent.DeleteOutgoing(id)).void
+                        }
+            clear    <- awaitGroupOutgoing(running, groupId, attempts = 40)
+            result   <- if clear then groups.deleteHistory(groupId).map(_.map(_ => ujson.Obj("deleted" -> true)))
+                        else IO.pure(Left(ServiceError.StoreFailed("group:outgoing-busy")))
+          yield result
+    }
+
+  /** History deletion removes rows that pending retries and late ACKs still refer to; wait briefly for the runtime to cancel them. */
+  private def awaitGroupOutgoing(running: Running, groupId: ByteVector, attempts: Int): IO[Boolean] =
+    running.runtime.groupOutgoing(groupId).flatMap {
+      case ids if ids.isEmpty => IO.pure(true)
+      case _ if attempts <= 0 => IO.pure(false)
+      case _                  => IO.sleep(50.millis) *> awaitGroupOutgoing(running, groupId, attempts - 1)
+    }
 
   def requestChatGroupResend(
     groupId: ByteVector,
@@ -686,9 +707,7 @@ final class AppService private (
                         case Right(value) =>
                           running.store.blockPeer(userPub, value).map(_.left.map(error => ServiceError.StoreFailed(error.code)))
             _      <- result match
-                        case Right(_) =>
-                          running.runtime.submit(AppEvent.SetPeerBlock(userPub, blocked = true)).void *>
-                            IO.delay(hub.publish("state")) *> running.scheduler.notifyChange
+                        case Right(_) => IO.delay(hub.publish("state")) *> running.scheduler.notifyChange
                         case Left(_)  => IO.unit
           yield result
         }
@@ -706,9 +725,7 @@ final class AppService private (
                         case Right(value) =>
                           running.store.unblockPeer(userPub, value).map(_.left.map(error => ServiceError.StoreFailed(error.code)))
             _      <- result match
-                        case Right(_) =>
-                          running.runtime.submit(AppEvent.SetPeerBlock(userPub, blocked = false)).void *>
-                            IO.delay(hub.publish("state")) *> running.scheduler.notifyChange
+                        case Right(_) => IO.delay(hub.publish("state")) *> running.scheduler.notifyChange
                         case Left(_)  => IO.unit
           yield result
         }
@@ -1464,8 +1481,8 @@ final class AppService private (
             def conversationsFor(userPub: yochat.core.Ed25519Public): IO[Vector[(yochat.core.Ed25519Public, ByteVector)]] =
               runtime.conversationsFor(userPub)
 
-            def setPeerBlock(userPub: yochat.core.Ed25519Public, blocked: Boolean): IO[Unit] =
-              runtime.setPeerBlock(userPub, blocked)
+            def setGlobalGroupBlock(userPub: yochat.core.Ed25519Public, blocked: Boolean): IO[Unit] =
+              runtime.setGlobalGroupBlock(userPub, blocked)
           GroupService.create(store, gateway, identity, clock, IO.delay(hub.publish("state"))).map(Some(_))
 
   private def startFileService(

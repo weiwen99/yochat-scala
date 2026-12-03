@@ -244,14 +244,13 @@ private[store] object GroupRepository:
         .flatMap(rows => rows.traverse(decodeGroupMessage(runtime, groupId, _)).map(_.toVector))
     }
 
-  /** Removes this machine's message rows and inbound dedupe keys for one group. Ops, watermarks, join baselines and the author clock stay, so
-    * sequences cannot rewind and membership state survives.
+  /** Removes this machine's message rows for one group. Ops, watermarks, join baselines, the author clock and the `group_received` dedupe keys
+    * stay: sequences cannot rewind, membership survives, and a re-delivered frame is still recognised as already seen (ADR-0019 §9).
     */
   def deleteHistory(runtime: StoreRuntime, groupId: ByteVector): IO[Either[StorageError, Unit]] =
     runtime.run {
       val group = groupId.toArray
       sql"DELETE FROM messages WHERE id IN (SELECT message_id FROM group_messages WHERE group_id = $group)".stripMargin.update.run *>
-        sql"DELETE FROM group_received WHERE group_id = $group".stripMargin.update.run *>
         sql"DELETE FROM group_messages WHERE group_id = $group".stripMargin.update.run.void
     }
 
@@ -327,6 +326,28 @@ private[store] object GroupRepository:
   def unblock(runtime: StoreRuntime, groupId: ByteVector, user: Ed25519Public): IO[Either[StorageError, Unit]] =
     runtime.run {
       sql"DELETE FROM group_blocks WHERE group_id = ${groupId.toArray} AND user_pub = ${user.bytes.toArray}".stripMargin.update.run.void
+    }
+
+  def blockGlobal(runtime: StoreRuntime, user: Ed25519Public, now: Long): IO[Either[StorageError, Unit]] =
+    runtime.run {
+      sql"""INSERT OR IGNORE INTO group_global_blocks(user_pub, created_at) VALUES (${user.bytes.toArray}, $now)""".stripMargin.update.run.void
+    }
+
+  def unblockGlobal(runtime: StoreRuntime, user: Ed25519Public): IO[Either[StorageError, Unit]] =
+    runtime.run {
+      sql"DELETE FROM group_global_blocks WHERE user_pub = ${user.bytes.toArray}".stripMargin.update.run.void
+    }
+
+  def listGlobalBlocks(runtime: StoreRuntime): IO[Either[StorageError, Set[Ed25519Public]]] =
+    runtime.run {
+      sql"SELECT user_pub FROM group_global_blocks".stripMargin
+        .query[Array[Byte]]
+        .to[List]
+        .flatMap(rows =>
+          rows
+            .traverse(raw => fromEither(Ed25519Public.from(ByteVector.view(raw)).left.map(_ => StorageError.InvalidEnvelope)))
+            .map(_.toSet)
+        )
     }
 
   def listBlocks(runtime: StoreRuntime): IO[Either[StorageError, Map[ByteVector, Set[Ed25519Public]]]] =

@@ -35,10 +35,6 @@ final class Store private[store] (
   def isBlocked(userPub: Ed25519Public): IO[Boolean] =
     blockedPeers.get.map(_.contains(userPub)) // scalafix:ok DisableSyntax.no-unsafe-get
 
-  /** The in-memory block set, for callers that filter a batch instead of probing one peer. */
-  def blockedPeerSet: IO[Set[Ed25519Public]] =
-    blockedPeers.get // scalafix:ok DisableSyntax.no-unsafe-get
-
   def blockPeer(userPub: Ed25519Public, expectedLockGeneration: Long): IO[Either[StorageError, Boolean]] =
     BlockedPeerRepository.block(runtime, userPub, expectedLockGeneration).flatMap {
       case Right(changed) => blockedPeers.update(_ + userPub).as(Right(changed))
@@ -893,6 +889,15 @@ final class Store private[store] (
 
   def groupBlocks: IO[Either[StorageError, Map[ByteVector, Set[Ed25519Public]]]] =
     GroupRepository.listBlocks(runtime)
+
+  def groupGlobalBlocks: IO[Either[StorageError, Set[Ed25519Public]]] =
+    GroupRepository.listGlobalBlocks(runtime)
+
+  def blockGlobalGroupPeer(user: Ed25519Public, now: Long): IO[Either[StorageError, Unit]] =
+    GroupRepository.blockGlobal(runtime, user, now)
+
+  def unblockGlobalGroupPeer(user: Ed25519Public): IO[Either[StorageError, Unit]] =
+    GroupRepository.unblockGlobal(runtime, user)
 
   def blockGroupPeer(groupId: ByteVector, user: Ed25519Public, now: Long): IO[Either[StorageError, Unit]] =
     GroupRepository.block(runtime, groupId, user, now)

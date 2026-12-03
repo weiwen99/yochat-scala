@@ -505,9 +505,9 @@ object Application:
           state.copy(groupBlocks = if next.isEmpty then state.groupBlocks - groupId else state.groupBlocks.updated(groupId, next)),
           Vector.empty
         )
-      case AppEvent.SetPeerBlock(userPub, blocked)                                                          =>
-        val next = if blocked then state.blockedPeers + userPub else state.blockedPeers - userPub
-        (state.copy(blockedPeers = next), Vector.empty)
+      case AppEvent.SetGlobalGroupBlock(userPub, blocked)                                                   =>
+        val next = if blocked then state.globalGroupBlocks + userPub else state.globalGroupBlocks - userPub
+        (state.copy(globalGroupBlocks = next), Vector.empty)
       case AppEvent.SetContactNote(userPub, note)                                                           =>
         state.contacts.get(userPub) match
           case None          => (state, Vector.empty)
@@ -1410,7 +1410,7 @@ object Application:
               payload.group.exists(group =>
                 group.kind == GroupKind.Chat &&
                   (state.groupBlocks.getOrElse(group.groupId, Set.empty).contains(session.state.peerUserPub) ||
-                    state.blockedPeers.contains(session.state.peerUserPub))
+                    state.globalGroupBlocks.contains(session.state.peerUserPub))
               )
             val effectiveActive                =
               if firstData && inbound.disposition == InboundDisposition.Overflow then nextSession else active

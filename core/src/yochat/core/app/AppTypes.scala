@@ -310,7 +310,7 @@ final case class AppState(
   order: Map[ByteVector, OrderClock] = Map.empty,
   lateArrival: Option[LateArrival] = None,
   groupBlocks: Map[ByteVector, Set[Ed25519Public]] = Map.empty,
-  blockedPeers: Set[Ed25519Public] = Set.empty
+  globalGroupBlocks: Set[Ed25519Public] = Set.empty
 ):
 
   override def toString: String =

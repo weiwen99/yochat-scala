@@ -17,4 +17,4 @@ trait GroupGateway:
 
   def setBlock(groupId: ByteVector, userPub: Ed25519Public, blocked: Boolean): IO[Unit]
 
-  def setPeerBlock(userPub: Ed25519Public, blocked: Boolean): IO[Unit]
+  def setGlobalGroupBlock(userPub: Ed25519Public, blocked: Boolean): IO[Unit]

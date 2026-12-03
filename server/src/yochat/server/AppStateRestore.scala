@@ -28,13 +28,13 @@ object AppStateRestore:
       lock     <- store.lockGeneration
       snapshot <- store.snapshot
       blocks   <- store.groupBlocks
-      blocked  <- store.listBlockedPeers
+      blocked  <- store.groupGlobalBlocks
       result   <- (lock, snapshot, blocked) match
                     case (Left(error), _, _)                             => IO.pure(Left(error))
                     case (_, Left(error), _)                             => IO.pure(Left(error))
                     case (_, _, Left(error))                             => IO.pure(Left(error))
                     case (Right(generation), Right(values), Right(rows)) =>
-                      fromSnapshot(store, generation, values, blocks.getOrElse(Map.empty), rows.map(_.userPub).toSet) match
+                      fromSnapshot(store, generation, values, blocks.getOrElse(Map.empty), rows) match
                         case Left(error)  => IO.pure(Left(error))
                         case Right(state) =>
                           ordersFrom(store, values).flatMap {
@@ -62,7 +62,7 @@ object AppStateRestore:
     generation: Long,
     snapshot: StoreSnapshot,
     groupBlocks: Map[ByteVector, Set[Ed25519Public]],
-    blockedPeers: Set[Ed25519Public]
+    globalGroupBlocks: Set[Ed25519Public]
   ): Either[StorageError, AppState] =
     for
       userPrivate   <- store.identity.userPrivate.toRight(StorageError.InvalidArgument("primary_user_private"))
@@ -85,7 +85,7 @@ object AppStateRestore:
       outgoing = outgoing,
       connection = ConnectionState.Offline,
       groupBlocks = groupBlocks,
-      blockedPeers = blockedPeers
+      globalGroupBlocks = globalGroupBlocks
     )
 
   private def ordersFrom(store: Store, snapshot: StoreSnapshot): IO[Either[StorageError, Map[ByteVector, OrderClock]]] =

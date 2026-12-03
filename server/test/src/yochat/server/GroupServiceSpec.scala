@@ -41,7 +41,7 @@ class GroupServiceSpec extends FunSuite:
         ()
       }
 
-    def setPeerBlock(userPub: Ed25519Public, blocked: Boolean): IO[Unit] =
+    def setGlobalGroupBlock(userPub: Ed25519Public, blocked: Boolean): IO[Unit] =
       IO.delay {
         peerBlocks += ((userPub, blocked))
         ()
@@ -193,15 +193,16 @@ class GroupServiceSpec extends FunSuite:
     }
   }
 
-  test("a global block from a group writes blocked_peers and updates the runtime") {
+  test("a global group block is separate from the S4 transport block and updates the runtime") {
     fixture { env =>
       val record = right(env.service.create("群", Vector(env.peer.publicKey)).unsafeRunSync())
       addMember(env, record.id, env.peer)
       assertEquals(env.service.block(record.id, env.peer.publicKey, global = true).unsafeRunSync(), Right(()))
-      assert(env.store.isBlocked(env.peer.publicKey).unsafeRunSync())
+      assertEquals(stored(env.store.groupGlobalBlocks.unsafeRunSync()), Set(env.peer.publicKey))
+      assert(!env.store.isBlocked(env.peer.publicKey).unsafeRunSync())
       assertEquals(env.outbox.peerBlockCalls, Vector((env.peer.publicKey, true)))
       assertEquals(env.service.unblock(record.id, env.peer.publicKey, global = true).unsafeRunSync(), Right(()))
-      assert(!env.store.isBlocked(env.peer.publicKey).unsafeRunSync())
+      assertEquals(stored(env.store.groupGlobalBlocks.unsafeRunSync()), Set.empty[Ed25519Public])
     }
   }
 
@@ -236,7 +237,7 @@ class GroupServiceSpec extends FunSuite:
         .accept(inviteId, record.id, late.publicKey, late.publicKey, nowMillis, late.privateKey)
         .fold(error => fail(s"accept: $error"), identity)
       env.service.handleInbound(GroupEnvelope(record.id, GroupKind.InviteAccept, 0L), GroupControl.encode(accept)).unsafeRunSync()
-      assertEquals(stored(env.store.loadGroupInvite(inviteId).unsafeRunSync()).state, GroupInviteState.Rejected)
+      assertEquals(stored(env.store.loadGroupInvite(inviteId).unsafeRunSync()).state, GroupInviteState.Failed)
       val after = stored(env.store.loadGroup(record.id).unsafeRunSync())
       assertEquals(GroupOps.fold(after.ops).map(_.members.size), Some(GroupOps.MaxMembers))
     }

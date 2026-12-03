@@ -78,8 +78,16 @@ final class AppRuntime private (
   def setGroupBlock(groupId: ByteVector, user: Ed25519Public, blocked: Boolean): IO[Unit] =
     ensureReady *> queue.offer(RuntimeCommand.App(AppEvent.SetGroupBlock(groupId, user, blocked))).void
 
-  def setPeerBlock(userPub: Ed25519Public, blocked: Boolean): IO[Unit] =
-    ensureReady *> queue.offer(RuntimeCommand.App(AppEvent.SetPeerBlock(userPub, blocked))).void
+  def setGlobalGroupBlock(userPub: Ed25519Public, blocked: Boolean): IO[Unit] =
+    ensureReady *> queue.offer(RuntimeCommand.App(AppEvent.SetGlobalGroupBlock(userPub, blocked))).void
+
+  /** Ids of outbound messages still waiting for delivery in one group, so history deletion can cancel them first. */
+  def groupOutgoing(groupId: ByteVector): IO[Vector[Long]] =
+    AppRuntime
+      .readRef(stateRef)
+      .map(
+        _.outgoing.values.filter(message => message.group.exists(_.groupId == groupId)).map(_.id).toVector
+      )
 
   /** Peer devices this runtime has a conversation with, so group fanout can pick the member's primary device. */
   def conversationsFor(userPub: Ed25519Public): IO[Vector[(Ed25519Public, ByteVector)]] =

@@ -145,7 +145,7 @@ object GroupInviteDirection:
       case _ => Left(StorageError.InvalidEnvelope)
 
 enum GroupInviteState:
-  case Pending, Accepted, Rejected, Expired
+  case Pending, Accepted, Rejected, Expired, Failed
 
 object GroupInviteState:
 
@@ -155,6 +155,7 @@ object GroupInviteState:
       case GroupInviteState.Accepted => 2
       case GroupInviteState.Rejected => 3
       case GroupInviteState.Expired  => 4
+      case GroupInviteState.Failed   => 5
 
   def fromCode(value: Int): Either[StorageError, GroupInviteState] =
     value match
@@ -162,6 +163,7 @@ object GroupInviteState:
       case 2 => Right(GroupInviteState.Accepted)
       case 3 => Right(GroupInviteState.Rejected)
       case 4 => Right(GroupInviteState.Expired)
+      case 5 => Right(GroupInviteState.Failed)
       case _ => Left(StorageError.InvalidEnvelope)
 
 final case class GroupRecord(
