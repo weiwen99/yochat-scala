@@ -16,6 +16,7 @@ Project-specific Scala and build rules. Read the `scala-best-practices` skill fi
 core/       pure state machines, protocol ADTs, domain newtypes
 store/      doobie + SQLite, transactions, query plans
 transport/  relay client, framing, reconnect, bounded queues
+files/      S5 file protocol, path policy, transfer state machine, rate limits, records
 server/     Pekko HTTP local service, IPC, health
 ui/         ScalaJS + Laminar client
 shell/      Electron main process, native notifications/keychain/single instance

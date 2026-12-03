@@ -7,6 +7,8 @@ cd "$(dirname "$0")"
 ./mill core.reformat
 ./mill store.fix
 ./mill store.reformat
+./mill files.fix
+./mill files.reformat
 ./mill server.fix
 ./mill server.reformat
 ./mill ui.fix

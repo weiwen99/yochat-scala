@@ -17,6 +17,9 @@ fi
 ./mill transport.checkFormat
 ./mill transport.fix --check
 ./mill transport.test
+./mill files.checkFormat
+./mill files.fix --check
+./mill files.test
 ./mill server.checkFormat
 ./mill server.fix --check
 ./mill server.test
@@ -36,6 +39,7 @@ node --check shell/electron-runtime.js
 node --check shell/browser-runtime.js
 bash -n desktop-gate.sh
 ./mill server.e2e
+./mill server.s5mirrore2e
 ./mill server.s2e2e
 ./mill server.s2perf
 ./mill server.s2bperf

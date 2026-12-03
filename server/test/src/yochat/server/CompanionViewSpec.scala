@@ -8,7 +8,18 @@ import scodec.bits.ByteVector
 
 import munit.FunSuite
 
-import yochat.store.{CompanionMessageRecord, KeySource, MasterKeyProvider, MessageState, Store, StoreConfig}
+import yochat.store.{
+  CompanionMessageRecord,
+  FileDirection,
+  FileSendInsert,
+  FileSendMeta,
+  FileSendStatus,
+  KeySource,
+  MasterKeyProvider,
+  MessageState,
+  Store,
+  StoreConfig
+}
 
 final class CompanionViewSpec extends FunSuite:
 
@@ -41,6 +52,22 @@ final class CompanionViewSpec extends FunSuite:
                               syncSeq = 1L
                             )
                           )
+              _        <- store.insertCompanionFileSend(
+                            FileSendInsert(
+                              ByteVector.fill(16)(7.toByte),
+                              fixture.conversationId,
+                              FileDirection.Inbound,
+                              fixture.peerUser,
+                              fixture.peerDevice,
+                              FileSendStatus.Active,
+                              99_999L,
+                              0L,
+                              1_000L,
+                              FileSendMeta("只读文件.pdf", ByteVector.fill(32)(2.toByte), 512L, 262_144, 1, ByteVector.fill(32)(3.toByte), 0L, 512L, None, copy = false),
+                              None
+                            ),
+                            1L
+                          )
               snapshot <- CompanionView.load(store)
               stateJson <- snapshot match
                              case Left(error) => IO.raiseError(new AssertionError(error.code))
@@ -56,6 +83,8 @@ final class CompanionViewSpec extends FunSuite:
               val body = messages.fold(error => fail(error.code), identity)
               assertEquals(ujson.read(body).arr.size, 1)
               assertEquals(ujson.read(body)(0).obj("body").str, "只读消息")
+              assertEquals(ujson.read(body)(0).obj("file").obj("displayName").str, "只读文件.pdf")
+              assertEquals(ujson.read(body)(0).obj("file").obj("readOnly").bool, true)
         }
         .unsafeRunSync()
     finally ExecutorTestSupport.deleteTree(directory)
