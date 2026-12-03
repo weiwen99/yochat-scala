@@ -1,6 +1,7 @@
 package yochat.store
 
 import munit.FunSuite
+import org.typelevel.doobie.implicits.*
 import scodec.bits.ByteVector
 
 import yochat.core.Ed25519Public
@@ -99,6 +100,32 @@ class FileStoreSpec extends FunSuite:
           assertEquals(StoreTestSupport.right(records).size, 3)
           assertEquals(StoreTestSupport.right(deleted), 3L)
           assertEquals(StoreTestSupport.right(after).downloads, 0L)
+      }
+    finally StoreTestSupport.deleteTree(directory)
+  }
+
+  test("file list and progress queries use their indexes") {
+    val directory = StoreTestSupport.temporaryDirectory("yochat-file-plans-")
+    try
+      StoreTestSupport.withStore(directory) { store =>
+        for
+          progressPlan <- store
+                            .transact(
+                              sql"EXPLAIN QUERY PLAN SELECT download_id FROM transfer_progress WHERE updated_at < 1"
+                                .query[(Int, Int, Int, String)]
+                                .to[List]
+                            )
+                            .map(StoreTestSupport.right)
+          sharesPlan   <- store
+                            .transact(
+                              sql"EXPLAIN QUERY PLAN SELECT share_id FROM file_shares WHERE device_pub = ${store.identity.devicePublic.bytes.toArray} ORDER BY created_at"
+                                .query[(Int, Int, Int, String)]
+                                .to[List]
+                            )
+                            .map(StoreTestSupport.right)
+        yield
+          assert(progressPlan.exists(_._4.contains("transfer_progress_updated")), progressPlan)
+          assert(sharesPlan.exists(_._4.contains("file_shares_device_created")), sharesPlan)
       }
     finally StoreTestSupport.deleteTree(directory)
   }

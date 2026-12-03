@@ -685,7 +685,9 @@ private[store] object MessageRepository:
                              if propagate then
                                sql"""UPDATE file_sends SET status = ${FileSendStatus.code(FileSendStatus.Revoked)},
                                     |  revision = revision + 1
-                                    |WHERE message_id = ${row.id} AND direction = ${FileDirection.code(FileDirection.Outbound)}""".stripMargin.update.run
+                                    |WHERE message_id = ${row.id} AND direction = ${FileDirection.code(
+                                     FileDirection.Outbound
+                                   )}""".stripMargin.update.run
                              else FC.unit
                          yield
                            val undelivered =

@@ -1,7 +1,8 @@
 package yochat.files
 
-// Imperative boundary: streaming hash/path walking and mutable in-memory transfer state.
-// scalafix:off
+// Binary frame writer and parser use bounded mutable buffers.
+// scalafix:off DisableSyntax.var
+// scalafix:off DisableSyntax.while
 
 import java.nio.{ByteBuffer, ByteOrder}
 

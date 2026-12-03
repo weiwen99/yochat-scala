@@ -49,7 +49,7 @@ object Lease:
         sourceDevicePub,
         expiresAt,
         FileCrypto.randomBytes(16),
-        Signature.from(ByteVector.fill(64)(0)).fold(_ => throw new IllegalStateException("signature"), identity)
+        Signature.zero
       )
       Crypto
         .sign(privateKey, signingInput(partial))

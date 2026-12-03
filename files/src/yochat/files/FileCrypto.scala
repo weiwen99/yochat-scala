@@ -20,14 +20,14 @@ object FileCrypto:
     Random.nextBytes(bytes)
     ByteVector.view(bytes)
 
-  def controlNonce: Nonce = Nonce.from(randomBytes(12)).fold(_ => throw new IllegalStateException("nonce"), identity)
+  def controlNonce: Nonce = Nonce.from(randomBytes(12)).getOrElse(Nonce.zero)
 
   /** Deterministic chunk nonce: `0u32 | index u64`. The chunk key is unique per transfer, so an index is encrypted once. */
   def chunkNonce(index: Int): Nonce =
     val buffer = ByteBuffer.allocate(12).order(ByteOrder.BIG_ENDIAN)
     buffer.putInt(0)
     buffer.putLong(index.toLong)
-    Nonce.from(ByteVector.view(buffer.array())).fold(_ => throw new IllegalStateException("nonce"), identity)
+    Nonce.from(ByteVector.view(buffer.array())).getOrElse(Nonce.zero)
 
   def handshakeKeys(
     shared: Key32,

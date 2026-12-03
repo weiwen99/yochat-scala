@@ -125,6 +125,16 @@ object files extends CommonModule with ScalafmtModule with ScalafixModule:
       mvn"org.typelevel::cats-effect:3.7.1"
     )
 
+  /** 16 MiB hash throughput receipt for ADR-0017 scope discipline. */
+  def bench(): Command[Unit] = Task.Command {
+    os.proc("java", "-cp", test.runClasspath().map(_.path).mkString(java.io.File.pathSeparator), "yochat.files.FileBench").call(
+      cwd = moduleDir,
+      stdout = os.Inherit,
+      stderr = os.Inherit
+    )
+    ()
+  }
+
 object server extends CommonModule with ScalafmtModule with ScalafixModule:
 
   def moduleDeps = Seq(core, store, transport, files)

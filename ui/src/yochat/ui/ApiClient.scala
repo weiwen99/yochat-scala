@@ -472,6 +472,9 @@ final class ApiClient:
   def transferSummary(): Future[ujson.Value] =
     request("GET", "/api/files/summary", None)
 
+  def deleteTransferRecords(): Future[Long] =
+    post("/api/files/records", ujson.Obj()).map(value => Json.long(value, "deleted").getOrElse(0L))
+
   def reloadMessages(conversationId: String): Unit = loadMessages(conversationId)
 
   def search(query: String, limit: Int = 20): Future[SearchResults] =

@@ -1,7 +1,8 @@
 package yochat.files
 
-// Imperative boundary: streaming hash/path walking and mutable in-memory transfer state.
-// scalafix:off
+// Imperative boundary: streaming hash and path walking.
+// scalafix:off DisableSyntax.var
+// scalafix:off DisableSyntax.while
 
 import java.nio.file.{Files, LinkOption, Path, StandardOpenOption}
 

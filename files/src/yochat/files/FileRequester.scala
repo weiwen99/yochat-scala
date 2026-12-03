@@ -1,7 +1,7 @@
 package yochat.files
 
-// IO Ref reads and Map lookups are intentional here; the transfer state lives in Refs.
-// scalafix:off
+// Map lookups for requester channels are Option-safe; Ref reads are IO.
+// scalafix:off DisableSyntax.no-unsafe-get
 
 import scala.concurrent.duration.*
 
@@ -38,8 +38,12 @@ private[files] object FileRequester:
       case Right(_)    =>
         val transferId = FileCrypto.randomBytes(16)
         val seed       = FileCrypto.randomBytes(32)
-        X25519KeyPair.fromSeed(yochat.core.X25519Private.from(seed).fold(_ => throw new IllegalStateException("seed"), identity)) match
-          case Left(_)          => IO.pure(Left(FileError.Protocol("ephemeral")))
+        yochat.core.X25519Private
+          .from(seed)
+          .left
+          .map(_ => FileError.Protocol("ephemeral"))
+          .flatMap(privateKey => X25519KeyPair.fromSeed(privateKey).left.map(_ => FileError.Protocol("ephemeral"))) match
+          case Left(error)      => IO.pure(Left(error))
           case Right(ephemeral) =>
             val timestamp = ctx.now
             val input     = FileControl.helloSigningInput(

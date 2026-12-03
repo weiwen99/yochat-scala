@@ -1,7 +1,9 @@
 package yochat.files
 
-// Imperative boundary: streaming hash/path walking and mutable in-memory transfer state.
-// scalafix:off
+// Mutable in-memory transfer state guarded by locks; refactors to Ref are out of scope.
+// scalafix:off DisableSyntax.var
+// scalafix:off DisableSyntax.no-unsafe-get
+// scalafix:off DisableSyntax.no-bare-clock
 
 import java.nio.file.Path
 import java.time.Clock

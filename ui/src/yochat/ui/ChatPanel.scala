@@ -76,7 +76,7 @@ object ChatPanel:
         child <-- state.map(value => routeBar(value.relay.online)),
         child <-- state.map(value => deleteBar(api, conversationId, value.readOnly)),
         child.maybe <-- state.map(value => if value.readOnly then Some(readOnlyBar()) else None),
-        child <-- api.messages.signal.map(messages => messageArea(api, conversationId, messages, api.selectedContact.now(), quote)),
+        child <-- api.messages.signal.map(messages => messageArea(api, ui, conversationId, messages, api.selectedContact.now(), quote)),
         child.maybe <-- state.map { value =>
           value.conversations.find(_.id == conversationId).filter(_.waiting).map(_ => waitingLine())
         },
@@ -149,6 +149,7 @@ object ChatPanel:
 
   private def messageArea(
     api: ApiClient,
+    ui: UiState,
     conversationId: String,
     messages: Vector[ChatMessage],
     contact: Option[Contact],
@@ -173,11 +174,12 @@ object ChatPanel:
           context.thisNode.ref.scrollTop = context.thisNode.ref.scrollHeight
         },
         div(cls := "date-rule", span(TimeFormat.day(messages.head.createdAt))),
-        messages.filterNot(_.state == "deleted").map(message => messageNode(api, conversationId, message, name, quote))
+        messages.filterNot(_.state == "deleted").map(message => messageNode(api, ui, conversationId, message, name, quote))
       )
 
   private def messageNode(
     api: ApiClient,
+    ui: UiState,
     conversationId: String,
     message: ChatMessage,
     peerName: String,
@@ -230,13 +232,13 @@ object ChatPanel:
         if deleted then div(cls := "bubble deleted", "此消息已删除")
         else
           message.file match
-            case Some(card) => fileNode(api, conversationId, message, card)
+            case Some(card) => fileNode(api, ui, conversationId, message, card)
             case None       => div(cls := "bubble", message.body),
         div(cls := "message-state", if own then stateLabel(message.state) else "")
       )
     )
 
-  private def fileNode(api: ApiClient, conversationId: String, message: ChatMessage, card: FileCard): HtmlElement =
+  private def fileNode(api: ApiClient, ui: UiState, conversationId: String, message: ChatMessage, card: FileCard): HtmlElement =
     val progress                       = Var(Option.empty[DownloadInfo])
     val polling                        = Var(false)
     def poll(downloadId: String): Unit =
@@ -258,7 +260,7 @@ object ChatPanel:
       polling.set(true)
       api.startFileDownload(message.id).onComplete {
         case Success(id)   => progress.set(Some(DownloadInfo(id, "", card.displayName, card.size, 0, 0, 0L, "running", None, 1, None))); poll(id)
-        case Failure(fail) => polling.set(false); api.describeError(fail)
+        case Failure(fail) => polling.set(false); ui.failure(api.describeError(fail))
       }
     val expired                        = card.expiresAt > 0 && card.expiresAt <= js.Date.now().toLong
     val own                            = card.direction == "Outbound"
@@ -358,7 +360,9 @@ object ChatPanel:
     path.foreach { value =>
       val copy    = dom.window.confirm("发送副本？\n确定：复制一份独立副本（占用额外本地空间）\n取消：引用原路径（仅桌面应用）")
       val caption = Option(dom.window.prompt("说明文字（可留空）")).getOrElse("")
-      api.sendFile(conversationId, value, copy, 7L, caption).onComplete {
+      val days    =
+        Option(dom.window.prompt("有效期（天，1–30）", "7")).flatMap(_.toLongOption).map(value => math.max(1L, math.min(30L, value))).getOrElse(7L)
+      api.sendFile(conversationId, value, copy, days, caption).onComplete {
         case Success(_)    => ()
         case Failure(fail) => ui.failure(api.describeError(fail))
       }
@@ -380,9 +384,11 @@ object ChatPanel:
       onChange --> { event =>
         val input = event.target.asInstanceOf[dom.HTMLInputElement] // scalafix:ok DisableSyntax.asInstanceOf
         Option(input.files.item(0)).foreach { file =>
+          val days =
+            Option(dom.window.prompt("有效期（天，1–30）", "7")).flatMap(_.toLongOption).map(value => math.max(1L, math.min(30L, value))).getOrElse(7L)
           api
             .uploadFile(file)
-            .flatMap(path => api.sendFile(conversationId, path, copy = true, 7L, ""))
+            .flatMap(path => api.sendFile(conversationId, path, copy = true, days, ""))
             .onComplete {
               case Success(_)    => ()
               case Failure(fail) => ui.failure(api.describeError(fail))

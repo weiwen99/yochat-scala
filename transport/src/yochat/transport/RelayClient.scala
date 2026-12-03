@@ -79,7 +79,7 @@ object RelayClient:
   private val ConnectTimeoutMs: Int          = 5_000
 
   val DefaultMaxIncomingBytes: Long     = 8L * 1024L * 1024L
-  val DefaultMaxFileIncomingBytes: Long = 64L * 1024L * 1024L
+  val DefaultMaxFileIncomingBytes: Long = 4L * 1024L * 1024L
 
   def connect(
     host: String,

@@ -8,6 +8,8 @@ object Signature:
 
   val Length: Int = 64
 
+  val zero: Signature = trust(ByteVector.fill(Length)(0))
+
   def from(value: ByteVector): Either[CoreError, Signature] = FixedBytes.check("signature", Length, value)
 
   private[core] def trust(value: ByteVector): Signature = value

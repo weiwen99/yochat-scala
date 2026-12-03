@@ -81,3 +81,29 @@ _Avoid_: 服务器, 代理
 **直接连接**:
 A connection between two devices that does not pass through a relay. It has one fewer observer than a relayed connection, at the cost of revealing the local public address to the peer.
 _Avoid_: P2P 连接
+
+## File transfer
+
+**文件发送**:
+One file carried as a chat message, identified by `sendId`, with a Merkle root over fixed-size chunks and a descriptor in `DataPayload` v4. The receiver sees a card and downloads on demand.
+_Avoid_: 附件消息, 文件消息（when the stored row is meant）
+
+**独立副本**:
+A send whose bytes are copied into the app's own directory before the message is sent, so later changes to the source do not alter what the receiver gets.
+_Avoid_: 快照, 缓存
+
+**共享**:
+A live reference from the sharer's device to a local file or directory, visible to all contacts, one group, or one contact. Revoking a share stops new opens but does not delete the source.
+_Avoid_: 发布, 上传
+
+**租约**:
+A source-device-signed, short-lived statement that a named requester device may fetch a content id from a named mirror device. Mirrors verify it before serving.
+_Avoid_: 令牌, token
+
+**镜像**:
+A device that has a completed local copy of a content id and has registered itself with the source device. It serves chunks only after the requester's consent decision.
+_Avoid_: 节点, 副本服务器
+
+**传输记录**:
+A persisted provider- or requester-side row for a download or browse, aggregatable by content, contact and time range; removable in bulk or by range.
+_Avoid_: 日志, 历史

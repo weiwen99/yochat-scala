@@ -42,9 +42,16 @@ object FilesPanel:
         case Success(value) =>
           summary.set(
             s"下载 ${Json.long(value, "downloads").getOrElse(0L)} 次 · 去重 ${Json.long(value, "uniqueDownloaders").getOrElse(0L)} 人 · " +
-              s"成功 ${Json.long(value, "successes").getOrElse(0L)} 次 · 浏览 ${Json.long(value, "browses").getOrElse(0L)} 次"
+              s"成功 ${Json.long(value, "successes").getOrElse(0L)} 次 · 去重成功 ${Json.long(value, "uniqueSuccessful").getOrElse(0L)} 人 · " +
+              s"浏览 ${Json.long(value, "browses").getOrElse(0L)} 次 · 去重浏览 ${Json.long(value, "uniqueBrowsers").getOrElse(0L)} 人"
           )
         case Failure(_)     => ()
+      }
+
+    def deleteRecords(): Unit =
+      api.deleteTransferRecords().onComplete {
+        case Success(_)    => refresh()
+        case Failure(fail) => ui.failure(api.describeError(fail))
       }
 
     def addShare(): Unit =
@@ -52,7 +59,7 @@ object FilesPanel:
         val name  = Option(dom.window.prompt("显示名（可留空）")).getOrElse("")
         val scope = Option(dom.window.prompt("可见范围：all（全部联系人）/ group（分组）/ contact（单个联系人）", "all")).getOrElse("all").trim
         val id    = if scope == "all" then "" else Option(dom.window.prompt("分组或联系人 id（32 字节 hex）")).getOrElse("")
-        val kind  = if path.endsWith("/") then "dir" else "dir"
+        val kind  = if path.endsWith("/") then "dir" else "file"
         api
           .registerFileShare(path, name, kind, if scope == "all" then Vector("all" -> "") else Vector(scope -> id), None)
           .onComplete {
@@ -129,6 +136,12 @@ object FilesPanel:
         div(
           cls := "files-section",
           h2("下载"),
+          button(
+            cls := "link-button danger",
+            tpe := "button",
+            onClick --> (_ => deleteRecords()),
+            "删除传输记录"
+          ),
           child <-- downloads.signal.map { values =>
             if values.isEmpty then div(cls := "files-empty", "没有下载。文件只在提供设备在线时可取。")
             else
@@ -174,6 +187,7 @@ object FilesPanel:
                   cls := "files-row",
                   span(cls := "files-name", transfer.relativePath),
                   span(cls := "files-meta", s"${transfer.bytes} B · ${transfer.rate} B/s"),
+                  span(cls := "files-meta", s"${transfer.peerUser.take(8)} · ${transfer.peerDevice.take(8)}"),
                   span(cls := "files-meta", transfer.network)
                 )
               }
@@ -188,7 +202,7 @@ object FilesPanel:
                   div(
                     cls := "files-row",
                     span(cls := "files-name", consent.displayName),
-                    span(cls := "files-meta", s"${consent.requesterUser.take(8)} · ${consent.requesterDevice.take(8)}"),
+                    span(cls := "files-meta", s"${consent.requesterUser} · ${consent.requesterDevice}"),
                     button(
                       cls    := "link-button",
                       tpe    := "button",

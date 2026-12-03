@@ -1,7 +1,7 @@
 package yochat.files
 
-// Imperative boundary: streaming hash/path walking and mutable in-memory transfer state.
-// scalafix:off
+// Token-bucket maps are read with Option-safe Map lookups and Ref reads.
+// scalafix:off DisableSyntax.no-unsafe-get
 
 import scala.concurrent.duration.*
 
@@ -12,15 +12,18 @@ import cats.effect.std.Semaphore
 final class RateLimiter private (
   peers: Ref[IO, Map[String, Semaphore[IO]]],
   buckets: Ref[IO, Map[String, (Double, Long)]],
+  globalBucket: Ref[IO, (Double, Long)],
   global: Semaphore[IO],
   bursts: Ref[IO, Map[String, (Double, Long)]]
 ):
 
-  private val PeerConcurrent  = 2
-  private val BytesPerSecond  = 8.0 * 1024.0 * 1024.0
-  private val BucketCapacity  = 8.0 * 1024.0 * 1024.0
-  private val BrowsePerSecond = 1.0
-  private val BrowseBurst     = 4.0
+  private val PeerConcurrent       = 2
+  private val BytesPerSecond       = 8.0 * 1024.0 * 1024.0
+  private val BucketCapacity       = 8.0 * 1024.0 * 1024.0
+  private val GlobalBytesPerSecond = 32.0 * 1024.0 * 1024.0
+  private val GlobalBucketCapacity = 32.0 * 1024.0 * 1024.0
+  private val BrowsePerSecond      = 1.0
+  private val BrowseBurst          = 4.0
 
   def withTransfer[A](peer: String)(body: IO[A]): IO[Either[FileError, A]] =
     global.tryAcquire.flatMap {
@@ -29,14 +32,20 @@ final class RateLimiter private (
         peerSemaphore(peer).flatMap(_.tryAcquire).flatMap {
           case false => global.release.as(Left(FileError.Busy))
           case true  =>
-            body.attempt.flatMap {
-              case Right(value) => peerSemaphore(peer).flatMap(_.release) *> global.release *> IO.pure(Right(value))
-              case Left(_)      => peerSemaphore(peer).flatMap(_.release) *> global.release *> IO.pure(Left(FileError.Storage))
-            }
+            body
+              .guarantee(peerSemaphore(peer).flatMap(_.release) *> global.release)
+              .attempt
+              .map {
+                case Right(value) => Right(value)
+                case Left(_)      => Left(FileError.Storage)
+              }
         }
     }
 
   def pace(peer: String, bytes: Long): IO[Unit] =
+    pacePeer(peer, bytes) *> paceGlobal(bytes)
+
+  private def pacePeer(peer: String, bytes: Long): IO[Unit] =
     def loop: IO[Unit] =
       IO.realTime.map(_.toMillis).flatMap { now =>
         buckets
@@ -48,8 +57,24 @@ final class RateLimiter private (
           }
           .flatMap {
             case true  => IO.unit
-            case false =>
-              IO.sleep(10.millis) *> loop
+            case false => IO.sleep(10.millis) *> loop
+          }
+      }
+    loop
+
+  private def paceGlobal(bytes: Long): IO[Unit] =
+    def loop: IO[Unit] =
+      IO.realTime.map(_.toMillis).flatMap { now =>
+        globalBucket
+          .modify { current =>
+            val (tokens, last) = current
+            val refilled       = math.min(GlobalBucketCapacity, tokens + (now - last).toDouble / 1_000.0 * GlobalBytesPerSecond)
+            if refilled >= bytes.toDouble then ((refilled - bytes.toDouble, now), true)
+            else ((refilled, now), false)
+          }
+          .flatMap {
+            case true  => IO.unit
+            case false => IO.sleep(10.millis) *> loop
           }
       }
     loop
@@ -78,12 +103,14 @@ final class RateLimiter private (
 
 object RateLimiter:
 
-  private val GlobalConcurrent = 4
+  private val GlobalConcurrent     = 4
+  private val GlobalBucketCapacity = 32.0 * 1024.0 * 1024.0
 
   def create: IO[RateLimiter] =
     for
-      peers   <- Ref.of[IO, Map[String, Semaphore[IO]]](Map.empty)
-      buckets <- Ref.of[IO, Map[String, (Double, Long)]](Map.empty)
-      global  <- Semaphore[IO](RateLimiter.GlobalConcurrent)
-      bursts  <- Ref.of[IO, Map[String, (Double, Long)]](Map.empty)
-    yield new RateLimiter(peers, buckets, global, bursts)
+      peers        <- Ref.of[IO, Map[String, Semaphore[IO]]](Map.empty)
+      buckets      <- Ref.of[IO, Map[String, (Double, Long)]](Map.empty)
+      globalBucket <- Ref.of[IO, (Double, Long)]((RateLimiter.GlobalBucketCapacity, 0L))
+      global       <- Semaphore[IO](RateLimiter.GlobalConcurrent)
+      bursts       <- Ref.of[IO, Map[String, (Double, Long)]](Map.empty)
+    yield new RateLimiter(peers, buckets, globalBucket, global, bursts)

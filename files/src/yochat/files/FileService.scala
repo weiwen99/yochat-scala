@@ -1,7 +1,7 @@
 package yochat.files
 
-// IO Ref reads and Map lookups are intentional here; the transfer state lives in Refs.
-// scalafix:off
+// Map lookups for transfer maps are Option-safe; Ref reads are IO.
+// scalafix:off DisableSyntax.no-unsafe-get
 
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path, StandardCopyOption, StandardOpenOption}

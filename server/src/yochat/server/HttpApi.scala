@@ -609,7 +609,7 @@ final class HttpApi private ():
                   post {
                     entity(as[String]) { body =>
                       withObject(body) { json =>
-                        (optional(json, "messageId")(long), optionalField(json, "peerUser"), optionalField(json, "shareId")) match
+                        (optional(json, "messageId")(fileLong), optionalField(json, "peerUser"), optionalField(json, "shareId")) match
                           case (Right(Some(messageId)), _, _)     =>
                             service.startFileDownload(messageId, optionalField(json, "downloadId").flatMap(value => ByteVector.fromHex(value)))
                           case (_, Some(peerRaw), Some(shareRaw)) =>
@@ -789,6 +789,11 @@ final class HttpApi private ():
       case _                       => Left(ServiceError.BadRequest(name))
 
   private def long(json: Value, name: String): Either[ServiceError, Long] =
+    field(json, name) match
+      case Some(ujson.Num(value)) if value.isWhole => Right(value.toLong)
+      case _                                       => Left(ServiceError.BadRequest(name))
+
+  private def fileLong(json: Value, name: String): Either[ServiceError, Long] =
     field(json, name) match
       case Some(ujson.Num(value)) if value.isWhole => Right(value.toLong)
       case Some(ujson.Str(value))                  => value.toLongOption.toRight(ServiceError.BadRequest(name))

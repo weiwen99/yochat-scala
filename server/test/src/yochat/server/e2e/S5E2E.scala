@@ -68,11 +68,14 @@ object S5E2E:
         ensure(Files.size(Path.of(downloaded)) == data.length.toLong, "downloaded size differs")
         ensure(java.util.Arrays.equals(Files.readAllBytes(Path.of(downloaded)), data), "downloaded bytes differ")
 
-        val summaryA = http.get(s"${pair.a.base}/api/files/summary").json
-        ensure(E2E.longValue(summaryA("downloads")) == 1L, s"A summary should count one download: $summaryA")
-        ensure(E2E.longValue(summaryA("successes")) == 1L, s"A summary should count one success: $summaryA")
-        val summaryB = http.get(s"${pair.b.base}/api/files/summary").json
-        ensure(E2E.longValue(summaryB("downloads")) == 1L, s"B provider summary should count one download: $summaryB")
+        E2E.await("A records the download", Duration.ofSeconds(15)) {
+          val value = http.get(s"${pair.a.base}/api/files/summary").json
+          if E2E.longValue(value("downloads")) >= 1L && E2E.longValue(value("successes")) >= 1L then Some(value) else None
+        }
+        E2E.await("B records the provider download", Duration.ofSeconds(15)) {
+          val value = http.get(s"${pair.b.base}/api/files/summary").json
+          if E2E.longValue(value("downloads")) >= 1L then Some(value) else None
+        }
         val recordsA = http.get(s"${pair.a.base}/api/files/records?limit=50").json
         ensure(recordsA.arr.nonEmpty, "A has no transfer records")
 

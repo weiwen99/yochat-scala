@@ -20,6 +20,7 @@ fi
 ./mill files.checkFormat
 ./mill files.fix --check
 ./mill files.test
+./mill files.bench
 ./mill server.checkFormat
 ./mill server.fix --check
 ./mill server.test

@@ -192,26 +192,26 @@ final class AppService private (
                       running.files match
                         case Some(files) => files.revokeSend(send.peerUserPub, send.peerDevicePub, send.sendId).void
                         case None        => IO.unit
-                    case _ => IO.unit
+                    case _                                                                          => IO.unit
                   }
                 else IO.unit
               revokeFile *>
-              value.undelivered
-                .foldLeft(IO.pure[Either[ServiceError, Int]](Right(0))) { (acc, id) =>
-                  acc.flatMap {
-                    case Left(error)  => IO.pure(Left(error))
-                    case Right(total) => running.runtime.submit(yochat.core.app.AppEvent.DeleteOutgoing(id)).map(_ => Right(total + 1))
+                value.undelivered
+                  .foldLeft(IO.pure[Either[ServiceError, Int]](Right(0))) { (acc, id) =>
+                    acc.flatMap {
+                      case Left(error)  => IO.pure(Left(error))
+                      case Right(total) => running.runtime.submit(yochat.core.app.AppEvent.DeleteOutgoing(id)).map(_ => Right(total + 1))
+                    }
                   }
-                }
-                .map { cancelled =>
-                  cancelled.map(_ =>
-                    ujson.Obj(
-                      "deleted"   -> value.deleted,
-                      "boundary"  -> (if value.undelivered.nonEmpty then "undelivered" else "none"),
-                      "cancelled" -> value.undelivered.size
+                  .map { cancelled =>
+                    cancelled.map(_ =>
+                      ujson.Obj(
+                        "deleted"   -> value.deleted,
+                        "boundary"  -> (if value.undelivered.nonEmpty then "undelivered" else "none"),
+                        "cancelled" -> value.undelivered.size
+                      )
                     )
-                  )
-                }
+                  }
           }
       }
     }

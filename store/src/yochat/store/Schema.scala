@@ -107,6 +107,7 @@ private[store] object Schema:
                    case Some(8L) => v8TablesPresent
                    case Some(_)  => abort(StorageError.UnsupportedSchema)
                    case None     => abort(StorageError.UnsupportedSchema)
+      _       <- ensureV8Indexes
       lock    <- sql"SELECT value FROM meta WHERE key = 'lock-generation'".query[Long].option
       _       <- lock match
                    case Some(_) => FC.unit
@@ -249,6 +250,12 @@ private[store] object Schema:
       _ <- writeMeta("schema_version", Version)
     yield ()
 
+  private def ensureV8Indexes: ConnectionIO[Unit] =
+    for
+      _ <- sql"CREATE INDEX IF NOT EXISTS file_shares_device_created ON file_shares(device_pub, created_at)".update.run
+      _ <- sql"CREATE INDEX IF NOT EXISTS transfer_progress_updated ON transfer_progress(updated_at)".update.run
+    yield ()
+
   private def v8TablesPresent: ConnectionIO[Unit] =
     requiredTableCount(V8Tables).flatMap { count =>
       if count == V8Tables.size.toLong then FC.unit else abort(StorageError.UnsupportedSchema)
@@ -285,6 +292,7 @@ private[store] object Schema:
                  |  sealed_meta BLOB NOT NULL
                  |)""".stripMargin.update.run
       _ <- sql"CREATE INDEX IF NOT EXISTS file_shares_device ON file_shares(device_pub, status)".update.run
+      _ <- sql"CREATE INDEX IF NOT EXISTS file_shares_device_created ON file_shares(device_pub, created_at)".update.run
       _ <- sql"""CREATE TABLE IF NOT EXISTS file_share_grants (
                  |  share_id BLOB NOT NULL,
                  |  scope_kind INTEGER NOT NULL,
@@ -317,6 +325,7 @@ private[store] object Schema:
                  |  updated_at INTEGER NOT NULL,
                  |  sealed_temp BLOB NOT NULL
                  |)""".stripMargin.update.run
+      _ <- sql"CREATE INDEX IF NOT EXISTS transfer_progress_updated ON transfer_progress(updated_at)".update.run
       _ <- sql"""CREATE TABLE IF NOT EXISTS mirror_contents (
                  |  content_tag BLOB NOT NULL,
                  |  mirror_device_pub BLOB NOT NULL,

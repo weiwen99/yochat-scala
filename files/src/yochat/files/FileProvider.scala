@@ -1,7 +1,7 @@
 package yochat.files
 
-// IO Ref reads and Map lookups are intentional here; the transfer state lives in Refs.
-// scalafix:off
+// Map lookups for provider sessions are Option-safe; Ref reads are IO.
+// scalafix:off DisableSyntax.no-unsafe-get
 
 import java.nio.file.{Files, Path}
 
@@ -58,9 +58,9 @@ private[files] object FileProvider:
                       case Left(_)       => IO.unit
                       case Right(remote) =>
                         val seed = FileCrypto.randomBytes(32)
-                        X25519KeyPair.fromSeed(
-                          yochat.core.X25519Private.from(seed).fold(_ => throw new IllegalStateException("seed"), identity)
-                        ) match
+                        yochat.core.X25519Private
+                          .from(seed)
+                          .flatMap(privateKey => X25519KeyPair.fromSeed(privateKey).left.map(_ => FileError.Protocol("ephemeral"))) match
                           case Left(_)          => IO.unit
                           case Right(ephemeral) =>
                             Crypto.agree(ephemeral.privateKey, remote) match
@@ -190,7 +190,7 @@ private[files] object FileProvider:
     downloadId match
       case Left(error) => IO.pure(Left(error))
       case Right(id)   =>
-        if inner.obj.contains("sendId") then openSend(ctx, session, inner, id)
+        if inner.obj.contains("sendId") then IO.blocking(openSend(ctx, session, inner, id)).flatten
         else if inner.obj.contains("shareId") then openShare(ctx, session, inner, id)
         else if inner.obj.contains("contentId") && inner.obj.contains("lease") then openMirror(ctx, session, inner, id)
         else IO.pure(Left(FileError.Protocol("open")))
@@ -265,7 +265,7 @@ private[files] object FileProvider:
                     case Left(error)                               => IO.pure(Left(error))
                     case Right(path) if !Files.isRegularFile(path) => IO.pure(Left(FileError.Changed))
                     case Right(path)                               =>
-                      FilePaths.hashFile(path) match
+                      IO.blocking(FilePaths.hashFile(path)).flatMap {
                         case Left(error)                            => IO.pure(Left(error))
                         case Right((contentId, size, leaves, root)) =>
                           if expected.exists(_ != contentId) then IO.pure(Left(FileError.Changed))
@@ -291,6 +291,7 @@ private[files] object FileProvider:
                                 )
                               )
                             )
+                      }
               }
         }
 
@@ -321,9 +322,8 @@ private[files] object FileProvider:
             else
               val contentTag = ctx.store.contentTag(content)
               ctx.store.loadPeerDeviceList(lease.sourceUserPub).flatMap { deviceList =>
-                val sourceKnown = deviceList.toOption.exists(list =>
-                  list.verify && list.entries.exists(entry => entry.devicePub == source && entry.revokedAt.isEmpty)
-                )
+                val sourceKnown = deviceList.toOption
+                  .exists(list => list.verify && list.entries.exists(entry => entry.devicePub == source && entry.revokedAt.isEmpty))
                 if !sourceKnown then IO.pure(Left(FileError.Unauthorized))
                 else openMirrorContent(ctx, session, source, content, contentTag, lease, downloadId)
               }
@@ -337,65 +337,66 @@ private[files] object FileProvider:
     lease: MirrorLease,
     downloadId: ByteVector
   ): IO[Either[FileError, ProviderOpen]] =
-              ctx.store.loadMirrorContent(contentTag, ctx.identity.device.publicKey).flatMap {
-                case Left(_)        => IO.pure(Left(FileError.Unavailable))
-                case Right(records) =>
-                  records.find(record => record.sourceDevicePub == source && record.status == MirrorContentStatus.Active) match
-                    case None              => IO.pure(Left(FileError.Unavailable))
-                    case Some(storeRecord) =>
-                      val path = Path.of(storeRecord.meta.path)
-                      if !Files.isRegularFile(path) then
-                        ctx.store.updateMirrorContentStatus(contentTag, ctx.identity.device.publicKey, MirrorContentStatus.Missing, ctx.now) *>
-                          IO.pure(Left(FileError.Unavailable))
-                      else
-                        ctx.store
-                          .loadMirrorConsent(contentTag, ctx.identity.device.publicKey, session.requesterUser, session.requesterDevice)
-                          .flatMap {
-                            case Left(_)              => IO.pure(Left(FileError.Storage))
-                            case Right(None)          =>
-                              val pending = PendingConsent(
-                                FileCrypto.randomBytes(8).toHex,
-                                contentTag,
-                                session.requesterUser,
-                                session.requesterDevice,
-                                storeRecord.meta.displayName,
-                                storeRecord.meta.size,
-                                ctx.identity.device.publicKey,
-                                source
+    ctx.store.loadMirrorContent(contentTag, ctx.identity.device.publicKey).flatMap {
+      case Left(_)        => IO.pure(Left(FileError.Unavailable))
+      case Right(records) =>
+        records.find(record => record.sourceDevicePub == source && record.status == MirrorContentStatus.Active) match
+          case None              => IO.pure(Left(FileError.Unavailable))
+          case Some(storeRecord) =>
+            val path = Path.of(storeRecord.meta.path)
+            if !Files.isRegularFile(path) then
+              ctx.store.updateMirrorContentStatus(contentTag, ctx.identity.device.publicKey, MirrorContentStatus.Missing, ctx.now) *>
+                IO.pure(Left(FileError.Unavailable))
+            else
+              ctx.store
+                .loadMirrorConsent(contentTag, ctx.identity.device.publicKey, session.requesterUser, session.requesterDevice)
+                .flatMap {
+                  case Left(_)              => IO.pure(Left(FileError.Storage))
+                  case Right(None)          =>
+                    val pending = PendingConsent(
+                      FileCrypto.randomBytes(8).toHex,
+                      contentTag,
+                      session.requesterUser,
+                      session.requesterDevice,
+                      storeRecord.meta.displayName,
+                      storeRecord.meta.size,
+                      ctx.identity.device.publicKey,
+                      source
+                    )
+                    ctx.pending.update(_.updated(pending.id, pending)) *>
+                      ctx.publish("files").as(Left(FileError.ConsentRequired))
+                  case Right(Some(consent)) =>
+                    if consent.decision == yochat.store.MirrorConsentDecision.Deny then IO.pure(Left(FileError.Unauthorized))
+                    else
+                      IO.blocking(FilePaths.hashFile(path)).flatMap {
+                        case Left(error)                                => IO.pure(Left(error))
+                        case Right((actualContent, size, leaves, root)) =>
+                          if actualContent != content then IO.pure(Left(FileError.Integrity))
+                          else
+                            IO.pure(
+                              Right(
+                                ProviderOpen(
+                                  downloadId,
+                                  content,
+                                  size,
+                                  FileDescriptor.ChunkSize,
+                                  leaves.size,
+                                  root,
+                                  storeRecord.meta.displayName,
+                                  lease.expiresAt,
+                                  ctx.identity.device.publicKey,
+                                  ctx.identity.user.publicKey,
+                                  path,
+                                  leaves,
+                                  contentTag,
+                                  storeRecord.meta.displayName,
+                                  localIsSource = false
+                                )
                               )
-                              ctx.pending.update(_.updated(pending.id, pending)) *>
-                                ctx.publish("files").as(Left(FileError.ConsentRequired))
-                            case Right(Some(consent)) =>
-                              if consent.decision == yochat.store.MirrorConsentDecision.Deny then IO.pure(Left(FileError.Unauthorized))
-                              else
-                                FilePaths.hashFile(path) match
-                                  case Left(error)                                => IO.pure(Left(error))
-                                  case Right((actualContent, size, leaves, root)) =>
-                                    if actualContent != content then IO.pure(Left(FileError.Integrity))
-                                    else
-                                      IO.pure(
-                                        Right(
-                                          ProviderOpen(
-                                            downloadId,
-                                            content,
-                                            size,
-                                            FileDescriptor.ChunkSize,
-                                            leaves.size,
-                                            root,
-                                            storeRecord.meta.displayName,
-                                            lease.expiresAt,
-                                            ctx.identity.device.publicKey,
-                                            ctx.identity.user.publicKey,
-                                            path,
-                                            leaves,
-                                            contentTag,
-                                            storeRecord.meta.displayName,
-                                            localIsSource = false
-                                          )
-                                        )
-                                      )
-                          }
-              }
+                            )
+                      }
+                }
+    }
 
   private def sendAccept(ctx: FileContext, session: ProviderSession, opened: ProviderOpen): IO[Unit] =
     val mirrors: IO[Vector[MirrorOffer]] =
@@ -459,7 +460,7 @@ private[files] object FileProvider:
               else
                 val index = current.head
                 val rest  = current.tail
-                FilePaths.readChunk(opened.path, index, opened.chunkSize, opened.size) match
+                IO.blocking(FilePaths.readChunk(opened.path, index, opened.chunkSize, opened.size)).flatMap {
                   case Left(error)  => finishRecord(ctx, session, TransferOutcome.Failed, Some(error.code)) *> sendReject(ctx, session, error)
                   case Right(bytes) =>
                     val leaf = Merkle.leafHash(bytes)
@@ -481,6 +482,7 @@ private[files] object FileProvider:
                             ctx.relay.send(session.requesterDevice, RelayPayload.FileChunk(frame)) *>
                             ctx.limiter.pace(session.requesterDevice.bytes.toHex, bytes.size.toLong) *>
                             serve(rest)
+                }
             serve(unique)
     }
 
@@ -532,22 +534,18 @@ private[files] object FileProvider:
                   visibleTo(ctx, share, session.requesterUser).flatMap {
                     case false => sendReject(ctx, session, FileError.Unauthorized)
                     case true  =>
-                      recordBrowse(ctx, session, share) *>
-                        (FilePaths.resolve(Path.of(share.meta.rootPath), relative) match
-                          case Left(error) => sendReject(ctx, session, error)
-                          case Right(_)    =>
-                            FilePaths.list(Path.of(share.meta.rootPath), relative, cursor, limit) match
-                              case Left(error)    => sendReject(ctx, session, error)
-                              case Right(listing) =>
-                                val entries                        = listing.entries.map { entry =>
-                                  val base = ujson.Obj("name" -> entry.name, "isDir" -> entry.isDir)
-                                  if !entry.isDir then base("size") = entry.size
-                                  base
-                                }
-                                val extra: Vector[(String, Value)] =
-                                  Vector("entries" -> ujson.Arr(entries*), "skipped" -> ujson.Num(listing.skippedSymlinks.toDouble)) ++
-                                    listing.next.map(value => "next" -> ujson.Str(value))
-                                sendControl(ctx, session, "list-result", extra*))
+                      FilePaths.list(Path.of(share.meta.rootPath), relative, cursor, limit) match
+                        case Left(error)    => sendReject(ctx, session, error)
+                        case Right(listing) =>
+                          val entries                        = listing.entries.map { entry =>
+                            val base = ujson.Obj("name" -> entry.name, "isDir" -> entry.isDir)
+                            if !entry.isDir then base("size") = entry.size
+                            base
+                          }
+                          val extra: Vector[(String, Value)] =
+                            Vector("entries" -> ujson.Arr(entries*), "skipped" -> ujson.Num(listing.skippedSymlinks.toDouble)) ++
+                              listing.next.map(value => "next" -> ujson.Str(value))
+                          recordBrowse(ctx, session, share) *> sendControl(ctx, session, "list-result", extra*)
                   }
             }
     }

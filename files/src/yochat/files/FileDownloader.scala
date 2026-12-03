@@ -1,7 +1,7 @@
 package yochat.files
 
-// Imperative boundary: streaming hash/path walking and mutable in-memory transfer state.
-// scalafix:off
+// Map lookups for download channels are Option-safe; Ref reads are IO.
+// scalafix:off DisableSyntax.no-unsafe-get
 
 import java.nio.file.{Files, Path, StandardCopyOption, StandardOpenOption}
 
